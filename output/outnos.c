@@ -155,6 +155,7 @@ static struct nos_sym **nos_symbols_tail;
 static struct RAA *nos_undefined_segments; /* 擬似セグメント番号 / 2 → 未定義の struct nos_sym */
 
 static int32_t nos_slot_segment;         /* ..slot（wrt ..slot）のセグメントのベース */
+static int32_t nos_image_segment;        /* ..image（wrt ..image）のセグメントのベース */
 
 /* -g の行番号のファイルの表。番号 0 は主のファイル（inname）、ほかのファイルは名前 → 番号（1 から） */
 static struct hash_table nos_line_file_names;
@@ -170,7 +171,7 @@ static const struct {
     {"code", NOS_ROLE_CODE},       {"constant", NOS_ROLE_CONSTANT}, {"data", NOS_ROLE_DATA},
     {"zero", NOS_ROLE_ZERO},       {"tls_data", NOS_ROLE_TLS_DATA}, {"tls_zero", NOS_ROLE_TLS_ZERO},
     {"init", NOS_ROLE_INIT},       {"fini", NOS_ROLE_FINI},         {"unwind", NOS_ROLE_UNWIND},
-    {"blob", NOS_ROLE_BLOB},
+    {"blob", NOS_ROLE_BLOB},       {"stack_sizes", NOS_ROLE_STACK_SIZES},
 };
 
 /* 役割を書かないセクションの、名前から決める役割。名前がこの名前か「この名前.」で始まるときに使う。 */
@@ -180,7 +181,8 @@ static const struct {
 } nos_role_names[] = {
     {".text", NOS_ROLE_CODE},      {".rodata", NOS_ROLE_CONSTANT},  {".data", NOS_ROLE_DATA},
     {".bss", NOS_ROLE_ZERO},       {".tdata", NOS_ROLE_TLS_DATA},   {".tbss", NOS_ROLE_TLS_ZERO},
-    {".init_array", NOS_ROLE_INIT}, {".fini_array", NOS_ROLE_FINI}, {".eh_frame", NOS_ROLE_UNWIND},
+    {".init_array", NOS_ROLE_INIT}, {".fini_array", NOS_ROLE_FINI}, {".unwind", NOS_ROLE_UNWIND},
+    {".stack_sizes", NOS_ROLE_STACK_SIZES},
 };
 
 /* DWARF の部分の名前（DWARF 5 の 7.1 のセクション名から .debug_ を除いたもの）。 */
@@ -227,6 +229,8 @@ static const char *nos_role_name(enum nos_role role)
         return "declaration";
     case NOS_ROLE_BLOB:
         return "blob";
+    case NOS_ROLE_STACK_SIZES:
+        return "stack_sizes";
     }
     panic();
 }
@@ -240,7 +244,7 @@ static bool nos_role_empty(enum nos_role role)
 /* イメージのアドレスを持たない（マップしない）役割。 */
 static bool nos_role_unmapped(enum nos_role role)
 {
-    return role == NOS_ROLE_DEBUG || role == NOS_ROLE_DECLARATION || role == NOS_ROLE_BLOB;
+    return role == NOS_ROLE_DEBUG || role == NOS_ROLE_DECLARATION || role == NOS_ROLE_BLOB || role == NOS_ROLE_STACK_SIZES;
 }
 
 static bool nos_role_tls(enum nos_role role)
@@ -266,6 +270,7 @@ static uint32_t nos_role_align_shift(enum nos_role role)
         return 3;
     case NOS_ROLE_DEBUG:
     case NOS_ROLE_BLOB:
+    case NOS_ROLE_STACK_SIZES:
         return 0;
     }
     panic();
@@ -668,7 +673,7 @@ static void nos_symdef(char *name, int32_t segment, int64_t offset, int is_globa
     bool undefined;
 
     if (name[0] == '.' && name[1] == '.') {
-        if (name[2] != '@' && strcmp(name, "..slot"))
+        if (name[2] != '@' && strcmp(name, "..slot") && strcmp(name, "..image"))
             nasm_nonfatal("知らない特別なシンボル `%s'", name);
         return; /* NASM の特別なシンボルとマクロの中のラベルは、表に入れない */
     }
@@ -802,7 +807,7 @@ static bool nos_target(int32_t segment, int64_t offset, bool located, bool exact
 
     nasm_zero(*t);
     if (segment == NO_SEG) {
-        nasm_nonfatal("絶対アドレスへの相対の参照とスロットの参照は .NOS に無い");
+        nasm_nonfatal("絶対アドレスを指す参照（相対の参照、スロット、wrt ..image）は .NOS に無い");
         return false;
     }
     if (!s) {
@@ -863,6 +868,14 @@ static bool nos_kind_absolute(const struct nos_target *t, const struct out_data 
     const struct nos_sect *s = t->section ? t->section : t->symbol->section;
     bool debug = s && s->role == NOS_ROLE_DEBUG;
 
+    if (d->twrt == nos_image_segment) {
+        if (d->size != 8 || debug || (!s && (!t->symbol || t->symbol->absolute))) {
+            nasm_nonfatal("wrt ..image は、イメージの中のアドレス（セクションか、ラベルか、未定義のシンボル）を指す 8 byte の値（dq）だけ");
+            return false;
+        }
+        *kind = NOS_X86_64_IMAGE64;
+        return true;
+    }
     if (d->size == 8) {
         *kind = debug ? NOS_X86_64_SECTION64 : NOS_X86_64_ABS64;
         return true;
@@ -915,8 +928,12 @@ static void nos_reference(struct nos_sect *s, const struct out_data *d)
         nasm_nonfatal("%s のセクション `%s' はリロケーションを持てない", nos_role_name(s->role), s->name);
         return;
     }
-    if (d->twrt != NO_SEG && d->twrt != nos_slot_segment) {
-        nasm_nonfatal("-f nos の wrt に書けるのは ..slot だけ");
+    if (d->twrt != NO_SEG && d->twrt != nos_slot_segment && d->twrt != nos_image_segment) {
+        nasm_nonfatal("-f nos の wrt に書けるのは ..slot と ..image だけ");
+        return;
+    }
+    if (d->twrt == nos_image_segment && d->type != OUT_ADDRESS) {
+        nasm_nonfatal("wrt ..image は、アドレスの値（dq）だけ。相対の参照には書けない");
         return;
     }
     if (slot && (d->type != OUT_RELADDR || !instruction || d->size != 4 || (d->flags & OUT_BRANCH))) {
@@ -1314,6 +1331,58 @@ static uint32_t nos_string(struct SAA *strings, const char *text)
     return at;
 }
 
+/* UNWIND のセクション s（親は parent）が common/nos.h の規則を守っているか確かめる：struct nos_unwind の並びで、
+   リロケーションは IMAGE64 だけ。start は親の中を指し、language は 0 か IMAGE64。length は 0 でなく、frame の bit 2〜1 は 0。 */
+static void nos_unwind_check(const struct nos_sect *s, const struct nos_sect *parent)
+{
+    uint64_t records = s->bytes / sizeof(struct nos_unwind);
+    bool *start = nasm_zalloc(records ? records : 1);
+    bool *language = nasm_zalloc(records ? records : 1);
+    const struct nos_reloc *r;
+
+    if (s->bytes % sizeof(struct nos_unwind))
+        nasm_nonfatal("unwind のセクション `%s' の大きさが記録（%zu byte）の倍数でない", s->name, sizeof(struct nos_unwind));
+    if (s->align_shift < 3)
+        nasm_nonfatal("unwind のセクション `%s' のアラインメントは 8 以上", s->name);
+    saa_rewind(s->relocs);
+    while ((r = saa_rstruct(s->relocs))) {
+        uint64_t field = r->offset % sizeof(struct nos_unwind);
+        uint64_t record = r->offset / sizeof(struct nos_unwind);
+        const struct nos_sect *target = r->section ? r->section : r->symbol->section;
+
+        if (r->kind != NOS_X86_64_IMAGE64 || (field != offsetof(struct nos_unwind, start) &&
+                                              field != offsetof(struct nos_unwind, language))) {
+            nasm_nonfatal("unwind のセクション `%s' のリロケーションは、start と language の欄の IMAGE64 だけ", s->name);
+            continue;
+        }
+        if (record >= records)
+            continue;
+        if (field == offsetof(struct nos_unwind, start)) {
+            if (target != parent)
+                nasm_nonfatal("unwind のセクション `%s' の start は、親 `%s' の中を指す", s->name, parent->name);
+            start[record] = true;
+        } else {
+            language[record] = true;
+        }
+    }
+    saa_rewind(s->data);
+    for (uint64_t i = 0; i < records; i++) {
+        struct nos_unwind u;
+
+        saa_rnbytes(s->data, &u, sizeof u);
+        if (!start[i])
+            nasm_nonfatal("unwind のセクション `%s' の %" PRIu64 " 番目の記録の start に IMAGE64 のリロケーションがない", s->name, i);
+        if (!le64toh(u.length))
+            nasm_nonfatal("unwind のセクション `%s' の %" PRIu64 " 番目の記録の length が 0", s->name, i);
+        if (le64toh(u.frame) & 6)
+            nasm_nonfatal("unwind のセクション `%s' の %" PRIu64 " 番目の記録の frame の bit 2〜1 が 0 でない", s->name, i);
+        if (!language[i] && le64toh(u.language))
+            nasm_nonfatal("unwind のセクション `%s' の %" PRIu64 " 番目の記録の language に値があるのにリロケーションがない", s->name, i);
+    }
+    nasm_free(start);
+    nasm_free(language);
+}
+
 /* グループと親を名前から番号にし、MERGE の大きさを確かめる。エラーはセクションを宣言した場所で示す。 */
 static void nos_sections_resolve(struct SAA *groups)
 {
@@ -1333,6 +1402,10 @@ static void nos_sections_resolve(struct SAA *groups)
                 nasm_nonfatal("セクション `%s' の親 `%s' がない（自分は親にできない）", s->name, s->parent);
             else
                 s->parent_number = p->index + 1;
+            if (p && p != s && s->role == NOS_ROLE_UNWIND)
+                nos_unwind_check(s, p);
+        } else if (s->role == NOS_ROLE_UNWIND) {
+            nasm_nonfatal("unwind のセクション `%s' に parent= がない（記録の範囲を持つ関数のセクション）", s->name);
         }
         if (!s->group)
             continue;
@@ -1628,6 +1701,8 @@ static void nos_init(void)
     nos_undefined_segments = raa_init();
     nos_slot_segment = seg_alloc() + 1;
     backend_label("..slot", nos_slot_segment, 0);
+    nos_image_segment = seg_alloc() + 1;
+    backend_label("..image", nos_image_segment, 0);
 }
 
 extern macros_t nos_stdmac[];

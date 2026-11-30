@@ -3,3 +3,148 @@
 
 OUT: nos
 %define __?SECT?__ [section .text]
+
+;; ---- 巻き戻しの記録（Nocturne の docs/nocturne-native-abi.md §0、common/nos.h の struct nos_unwind） ----
+;;
+;; nos_unwind 親, 先頭, 終わり, 基準, オフセット, 言語の表 [, レジスター, n]...
+;;   関数一つ（呼び出しの命令の範囲）の記録を、親のセクションを親とする unwind のセクション `.unwind` 親 に 80 byte 書く。
+;;   書いた後は、元のセクションに戻る。
+;;     親        ：範囲を持つセクションの名前（例：.text）。記録のセクションの名前は、これに `.unwind` を前置した名前
+;;     先頭、終わり：範囲の先頭と、範囲の外の最初のアドレス（同じセクションのラベル）。長さは 終わり - 先頭
+;;     基準      ：フレームの上端 F の基準のレジスター（rsp か rbp）
+;;     オフセット  ：F = 基準 + オフセット（8 の倍数）。F は、呼ばれた関数が戻った直後の、呼んだ側の rsp
+;;     言語の表   ：struct nos_unwind_language を置いたラベル。片付けも捕捉も無ければ 0
+;;     レジスター, n：保存してあるレジスター（rbx、rbp、r12、r13、r14、r15）と、その場所 [F - 8n]（n は 2 以上）。
+;;                  保存していないレジスターは書かない。何組でも書ける
+;;   例（rbp を基準にし、rbx を [F - 24] に保存する関数）：
+;;     nos_unwind .text, f, f.end, rbp, 16, 0, rbp, 2, rbx, 3
+%macro nos_unwind 6-*
+    %push nos_unwind
+    %assign %$rbx 0
+    %assign %$rbp 0
+    %assign %$r12 0
+    %assign %$r13 0
+    %assign %$r14 0
+    %assign %$r15 0
+    %ifidni %4, rsp
+        %assign %$base 0
+    %elifidni %4, rbp
+        %assign %$base 1
+    %else
+        %error nos_unwind: 基準は rsp か rbp
+        %assign %$base 0
+    %endif
+    %if ((%5) & 7) != 0
+        %error nos_unwind: オフセットは 8 の倍数
+    %endif
+    %if (%0 - 6) % 2 != 0
+        %error nos_unwind: レジスターと場所は組で書く
+    %endif
+    %rotate 6
+    %rep (%0 - 6) / 2
+        %assign %$n (%2)
+        %if %$n < 2
+            %error nos_unwind: 保存の場所 n は 2 以上
+        %endif
+        %ifidni %1, rbx
+            %if %$rbx != 0
+                %error nos_unwind: rbx が二度書かれている
+            %endif
+            %assign %$rbx %$n
+        %elifidni %1, rbp
+            %if %$rbp != 0
+                %error nos_unwind: rbp が二度書かれている
+            %endif
+            %assign %$rbp %$n
+        %elifidni %1, r12
+            %if %$r12 != 0
+                %error nos_unwind: r12 が二度書かれている
+            %endif
+            %assign %$r12 %$n
+        %elifidni %1, r13
+            %if %$r13 != 0
+                %error nos_unwind: r13 が二度書かれている
+            %endif
+            %assign %$r13 %$n
+        %elifidni %1, r14
+            %if %$r14 != 0
+                %error nos_unwind: r14 が二度書かれている
+            %endif
+            %assign %$r14 %$n
+        %elifidni %1, r15
+            %if %$r15 != 0
+                %error nos_unwind: r15 が二度書かれている
+            %endif
+            %assign %$r15 %$n
+        %else
+            %error nos_unwind: 保存できるレジスターは rbx、rbp、r12、r13、r14、r15
+        %endif
+        %rotate 2
+    %endrep
+    ;; 6 + 組の数 × 2 = 引数の数だけ回したので、引数は元の並びに戻っている
+    %if (%0 - 6) % 2 == 0
+        %xdefine %$previous __?SECT?__
+        %xdefine %$unwind_section .unwind %+ %1
+        section %$unwind_section unwind parent=%1
+            dq (%2) wrt ..image
+            dq (%3) - (%2)
+            dq ((%5) & ~7) | %$base
+            dq %$rbx, %$rbp, %$r12, %$r13, %$r14, %$r15
+        %ifnum %6
+            %if (%6) != 0
+                %error nos_unwind: 言語の表は 0 かラベル
+            %endif
+            dq 0
+        %else
+            dq (%6) wrt ..image
+        %endif
+        %xdefine __?SECT?__ %$previous
+        __?SECT?__
+    %endif
+    %pop
+%endmacro
+
+;; nos_image_dq 値
+;;   イメージのベースからのオフセットを 8 byte で書く（IMAGE64）。値はラベルか式で、無い印の 0 だけが数で書ける。
+;;   言語の表（struct nos_unwind_language）の場所の欄と、sites の項の start と landing、types の並びの項に使う。
+%macro nos_image_dq 1
+    %ifnum %1
+        %if (%1) != 0
+            %error nos_image_dq: 数で書けるのは 0（無い印）だけ。アドレスはラベルで書く
+        %endif
+        dq 0
+    %else
+        dq (%1) wrt ..image
+    %endif
+%endmacro
+
+;; nos_unwind_language ハンドラー, sites, site_count, actions, action_count, types, type_count
+;;   言語の表（56 byte）。関数のセクションを親とする constant のセクション（align=8）に置く。ハンドラーは、型を照らす関数の
+;;   アドレスを持つ 8 byte の欄のラベル（同じ親の別の constant のセクションに `dq 関数` で置く）。ラベルの欄は、
+;;   無ければ 0。個数は数。
+%macro nos_unwind_language 7
+    nos_image_dq %1
+    nos_image_dq %2
+    dq %3
+    nos_image_dq %4
+    dq %5
+    nos_image_dq %6
+    dq %7
+%endmacro
+
+;; nos_unwind_site 先頭, 終わり, 着地, action
+;;   sites の項（32 byte）。呼び出しの命令の範囲 [先頭, 終わり) と、着地のラベル（無ければ 0）と、action（0 は片付けだけ。
+;;   n は actions[n - 1] から始まる鎖）。
+%macro nos_unwind_site 4
+    nos_image_dq %1
+    dq (%2) - (%1)
+    nos_image_dq %3
+    dq %4
+%endmacro
+
+;; nos_unwind_action 型, 次
+;;   actions の項（16 byte）。型は 0（片付け）か n（types[n - 1] の型を捕まえる）、次は鎖の次（0 は終わり、n は actions[n - 1]）。
+%macro nos_unwind_action 2
+    dq %1
+    dq %2
+%endmacro

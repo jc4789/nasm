@@ -199,17 +199,52 @@ struct nos_image {
     struct nos_range tls;    /* TLS テンプレート（初期値の部分）。CONSTANT か RELOCATED の中 */
     uint64_t tls_bytes;      /* TLS ブロック全体（テンプレートと、0 で埋める残り）。0 は TLS なし */
     uint64_t tls_align;      /* 2 の冪。TLS がなければ 0 */
-    struct nos_range unwind_index; /* struct nos_unwind[]、start の昇順。CONSTANT の中 */
-    struct nos_range unwind;       /* CFI の CIE と FDE（docs/nocturne-native-abi.md §0）。CONSTANT の中 */
+    struct nos_range unwind; /* 巻き戻しの記録 struct nos_unwind[]。start の昇順で重ならない。CONSTANT の中で 8 に揃う */
 };
 
-/* init、fini、tls、unwind_index、unwind は、マップしたイメージの中のアドレスで、プロセスの中のコードが読む。カーネルは
-   これを struct kabi_image（common/abi.h）に入れて、起動の集合は struct kabi_start で、後から読み込んだイメージは
-   SYS_IMAGE_MAP の結果で中核のライブラリーに渡す。ドライバーとカーネルは init、fini、tls、アンワインドのテーブルを持たない。 */
+/* init、fini、tls、unwind は、マップしたイメージの中のアドレスで、プロセスの中のコードが読む。カーネルはこれを
+   struct kabi_image（common/abi.h）に入れて、起動の集合は struct kabi_start で、後から読み込んだイメージは SYS_IMAGE_MAP の
+   結果で中核のライブラリーに渡す。ドライバーとカーネルは init、fini、tls、巻き戻しの記録を持たない。 */
 
+/* ---- 巻き戻しの記録（docs/nocturne-native-abi.md §0 の「巻き戻しの表と例外」） ----
+   アドレスの範囲ごとに、その範囲の呼び出しの命令の所での、一つのフレームの戻し方を書く。オフセットは、どれもイメージの
+   ベースから（コードの領域へ入れた記録は、領域の先頭から）。記録と言語の表は CONSTANT の中に、アドレスを持つ 8 byte の欄
+   （handler、types の先）は RELOCATED の中にある。巻き戻しのコードは中核のライブラリーの user/runtime/src/native/unwind.c。 */
+#define NOS_UNWIND_FRAME_RBP 0x1ull                  /* frame の bit 0：F の基準は rbp（0 なら rsp） */
+#define NOS_UNWIND_FRAME_OFFSET 0xFFFFFFFFFFFFFFF8ull /* frame の bit 63〜3：基準に足す値（8 の倍数）。bit 2〜1 は 0 */
+#define NOS_UNWIND_SAVED 6                            /* 保たれるレジスターの数 */
+/* 欄はどれも 64 bit で、記録と言語の表は 8 に揃う。 */
 struct nos_unwind {
-    uint32_t start; /* 関数の先頭の、ベースからのオフセット */
-    uint32_t fde;   /* その FDE の、ベースからのオフセット */
+    uint64_t start;    /* 範囲の先頭 */
+    uint64_t length;   /* 範囲の長さ（byte）。0 でない */
+    uint64_t frame;    /* フレームの上端 F（呼んだ側の、呼ばれた関数が戻った直後の rsp）の求め方：NOS_UNWIND_FRAME_* */
+    uint64_t saved[NOS_UNWIND_SAVED]; /* rbx、rbp、r12、r13、r14、r15 の順。0 は保存していない。n（2 以上）は [F - 8n] に
+                                         保存してある。[F - 8] は戻りのアドレス */
+    uint64_t language; /* struct nos_unwind_language の場所。0 は、片付けも捕捉も無い */
+};
+
+/* 言語の表（関数ごと）。 */
+struct nos_unwind_language {
+    uint64_t handler;      /* 型を照らす関数のアドレスを持つ 8 byte の欄の場所。0 は、型を見る捕捉が無い */
+    uint64_t sites;        /* struct nos_unwind_site[site_count]。start の昇順で重ならない */
+    uint64_t site_count;
+    uint64_t actions;      /* struct nos_unwind_action[action_count] */
+    uint64_t action_count;
+    uint64_t types;        /* uint64_t[type_count]：型の情報のアドレスを持つ 8 byte の欄の場所。0 はどの型も捕まえる */
+    uint64_t type_count;
+};
+
+/* 呼び出しの命令の範囲から、着地の場所へ。範囲に入る呼び出しが sites に無い関数は、その呼び出しから例外が出ない。 */
+struct nos_unwind_site {
+    uint64_t start;
+    uint64_t length;
+    uint64_t landing;      /* 着地の場所。0 は着地なし（巻き戻しを続ける） */
+    uint64_t action;       /* 0 は片付けだけ。n は actions[n - 1] から始まる鎖 */
+};
+
+struct nos_unwind_action {
+    uint64_t type;         /* 0 は片付け。n は types[n - 1] の型を捕まえる */
+    uint64_t next;         /* 鎖の次（n は actions[n - 1]）。0 は終わり */
 };
 
 enum nos_region_kind {
@@ -471,7 +506,7 @@ enum nos_role {
     NOS_ROLE_TLS_ZERO = 6,    /* TLS の 0 で埋める部分。ファイルに中身を持たない */
     NOS_ROLE_INIT = 7,        /* 8 byte の関数アドレスの配列。priority の昇順、同じなら入力の順に並ぶ */
     NOS_ROLE_FINI = 8,        /* 同じ */
-    NOS_ROLE_UNWIND = 9,      /* CFI の CIE と FDE */
+    NOS_ROLE_UNWIND = 9,      /* 巻き戻しの記録 struct nos_unwind の並び（下）。リンカーが集めて CONSTANT に置く */
     NOS_ROLE_DEBUG = 10,      /* DWARF の一つの部分（dwarf_part） */
     NOS_ROLE_DECLARATION = 11, /* 宣言（下の「宣言」）。名前は nos. で始まる。マップしない */
     NOS_ROLE_BLOB = 12,       /* ツール用のデータ。名前が BLOBS の名前になる。マップしない */
@@ -482,7 +517,17 @@ enum nos_role {
 
    STACK_SIZES のセクションの中身は、関数ごとに「関数の先頭の番地（8 byte。ABS64 のリロケーションで関数を指す）、
    フレームの大きさ（ULEB128。struct nos_stack_size の bytes）」の並びで、リロケーションは ABS64 だけ。parent は関数の
-   セクションで、関数が残る時だけ残る。リンカーは、残った記録をイメージの STACK_SIZES のテーブルにする。 */
+   セクションで、関数が残る時だけ残る。リンカーは、残った記録をイメージの STACK_SIZES のテーブルにする。
+
+   UNWIND のセクションの中身は struct nos_unwind（80 byte）の並びで、アラインメントは 8。parent は記録の範囲を持つ関数の
+   セクションで（無ければリンカーのエラー）、関数が残る時だけ残る。リロケーションは IMAGE64 だけで、start（範囲の先頭。
+   親のセクションのシンボルを指す）と language（言語の表。無ければリロケーションも無く 0）の欄にだけ置く。length、frame、
+   saved は定数。リンカーは、残った記録をイメージの CONSTANT の一つの並びに集め、start の昇順に並べてヘッダーの unwind
+   で指す。範囲が重なればエラー。
+   言語の表（struct nos_unwind_language と、その sites、actions、types の並び）は、関数のセクションを親とする CONSTANT の
+   セクションに置き、アラインメントは 8。その中の場所の欄（handler、sites、actions、types、sites の項の start と landing、
+   types の並びの 0 でない項）は IMAGE64 で書く。handler と types の先の、アドレスを持つ 8 byte の欄は、同じ親を持つ別の
+   CONSTANT のセクションに置いて ABS64 で書く（リンカーが RELOCATED に置く）。 */
 
 #define NOS_SECTION_RETAIN 0x1u /* 参照がなくても、不要セクションの削除で外さない */
 #define NOS_SECTION_MERGE 0x2u  /* entry_bytes の要素の並びで、同じ要素をまとめてよい */
@@ -624,6 +669,9 @@ enum nos_x86_64_relocation {
     NOS_X86_64_SECTION64 = 16,   /* 同じ */
     NOS_X86_64_SLOT32_BRANCH = 17, /* G + A - P。命令は call [rip + x] か jmp [rip + x]。S がイメージの中なら、リンカーが
                                       直接の呼び出し（addr32 call rel32、nop と jmp rel32。どちらも 6 byte）にする */
+    NOS_X86_64_IMAGE64 = 18,     /* S + A - B を 64 bit で。B はイメージのベース。S はイメージの中だけ（インポート、絶対
+                                    シンボル、TLS はエラー）。ベースリロケーションにならないので、CONSTANT に置ける。
+                                    巻き戻しの表の場所の欄 */
 };
 
 /* ---- アーカイブのスライス ----
@@ -753,7 +801,7 @@ struct nos_kernel_record {
 #define NOS_MIN_SLICE 32u
 #define NOS_MIN_TABLE 32u
 #define NOS_MIN_DRIVER_MANIFEST 16u
-#define NOS_MIN_IMAGE 240u
+#define NOS_MIN_IMAGE 224u
 #define NOS_MIN_REGION 40u
 #define NOS_MIN_RELOCATION_RUN 24u
 #define NOS_MIN_PROVIDER 16u
@@ -784,7 +832,10 @@ NOS_STATIC_ASSERT(sizeof(struct nos_slice) == NOS_MIN_SLICE, "struct nos_slice")
 NOS_STATIC_ASSERT(sizeof(struct nos_table) == NOS_MIN_TABLE, "struct nos_table");
 NOS_STATIC_ASSERT(sizeof(struct nos_driver_manifest) == NOS_MIN_DRIVER_MANIFEST, "struct nos_driver_manifest");
 NOS_STATIC_ASSERT(sizeof(struct nos_image) == NOS_MIN_IMAGE, "struct nos_image");
-NOS_STATIC_ASSERT(sizeof(struct nos_unwind) == 8, "struct nos_unwind");
+NOS_STATIC_ASSERT(sizeof(struct nos_unwind) == 80, "struct nos_unwind");
+NOS_STATIC_ASSERT(sizeof(struct nos_unwind_language) == 56, "struct nos_unwind_language");
+NOS_STATIC_ASSERT(sizeof(struct nos_unwind_site) == 32, "struct nos_unwind_site");
+NOS_STATIC_ASSERT(sizeof(struct nos_unwind_action) == 16, "struct nos_unwind_action");
 NOS_STATIC_ASSERT(sizeof(struct nos_region) == NOS_MIN_REGION, "struct nos_region");
 NOS_STATIC_ASSERT(sizeof(struct nos_relocation_run) == NOS_MIN_RELOCATION_RUN, "struct nos_relocation_run");
 NOS_STATIC_ASSERT(sizeof(struct nos_provider) == 24, "struct nos_provider");
