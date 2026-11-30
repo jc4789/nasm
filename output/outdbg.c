@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Copyright 1996-2020 The NASM Authors - All Rights Reserved */
-/* Copyright (c) Nocturne contributors. */
 
 /*
  * outdbg.c	output routines for the Netwide Assembler to produce
@@ -156,9 +155,7 @@ static const char *out_flags(enum out_flags flags)
 {
     static const char *out_flags[] = {
         "signed",
-        "unsigned",
-        "nowarn",
-        "branch"
+        "unsigned"
     };
     static char flags_buf[1024];
     unsigned long flv = flags;
