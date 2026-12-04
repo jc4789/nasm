@@ -30,6 +30,17 @@ static inline bool is_extern(enum label_type type)
 void define_label(const char *label, int32_t segment, int64_t offset,
                   bool normal);
 void backend_label(const char *label, int32_t segment, int64_t offset);
+
+struct label_info {
+    const char *label;          /* ソースに書いた名前 */
+    const char *name;           /* 接頭辞と接尾辞を付けた名前 */
+    enum label_type type;
+    bool defined;
+    int32_t segment;
+    int64_t offset;
+    const char *special;        /* global、extern、static の : の後ろ。無ければ NULL */
+};
+void label_each(void (*fn)(const struct label_info *info, void *ctx), void *ctx);
 bool declare_label(const char *label, enum label_type type,
                    const char *special);
 void set_label_mangle(enum directive which, const char *what);

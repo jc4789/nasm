@@ -66,7 +66,6 @@ sub init_mac() {
     return {
 	'name'   => undef,
         'lines'  => [],
-	'ifdefs' => [],
 	'static' => 0
     };
 }
@@ -86,11 +85,6 @@ sub flush_mac($$)
     return $init if (!$name);
 
     printf $out "\n\n/* --- from %s --- */\n\n", $mac->{'fname'};
-
-    my $ifdefs = $mac->{'ifdefs'};
-    if (scalar(@$ifdefs)) {
-	print $out '#if', join(' ||', map { " defined($_)" } @$ifdefs), "\n";
-    }
 
     if ($dump_text) {
 	print $out "/\*\n";
@@ -120,7 +114,6 @@ sub flush_mac($$)
 	$mac->{'static'} ? 'static ' : '',
 	$name, $dlen, $zlen, $name;
 
-    print $out "#endif\n" if (scalar(@$ifdefs));
     return $init;
 }
 
@@ -169,7 +162,6 @@ foreach my $args ( @ARGV ) {
 		my @out_alias = split(/\s+/, $1);
 		undef $pkg;
 		$mac = flush_mac($out, $mac);
-		push(@{$mac->{'ifdefs'}}, map { "OF_\U$_\E" } @out_alias);
 		$mac->{'name'} = $out_alias[0].'_stdmac';
 		$mac->{'fname'} = $fname;
 	    } elsif (m/^STD:\s*(\S+)$/) {

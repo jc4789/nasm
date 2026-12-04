@@ -2,1586 +2,2080 @@
 /* Copyright (c) Nocturne contributors. */
 
 /*
- * outnos.c：Nocturne の 64 bit .NOS オブジェクト（NOS_KIND_OBJECT、NOS_MACHINE_X86_64）を書く出力形式 -f nos。
- * 形式の定義は nos.h（Nocturne の common/nos.h の同一コピー）、書き方の仕様は ports/nasm/README.md にある。
+ * 出力形式 -f nos：Nocturne のオブジェクト .NOBJ（docs/nos.md の 5 章。書き方は 5.6）。形式の定義と読み手は Nocturne の木の
+ * common/nos.h と common/nos_read.h にあり、書いたファイルは読み手に通してから出す。命令とレジスターの知識は nosisa.c にある。
  *
- * NASM は参照先を「セグメント番号とオフセット」で渡すため、定義済みチャンク内の参照では、
- * ちょうどその位置に NOS_SCOPE_IMAGE（global）のシンボルがあればそれを指し（REPEATABLE 重複排除が
- * 正しく追従するように）、そうでなければそのチャンクの先頭を指す無名のローカルシンボル（アンカー）を
- * 参照先にする。データの自己相対式（dd x - $・dq x - $）はオフセットに $ の引き算が既に含まれており
- * 参照先のチャンク内位置が確定しないため、常にチャンクアンカー（または未定義の extern シンボル）を指す。
+ * section は、global のラベルを定義する所で塊に分ける。塊ごとに NASM の segment を一つ持ち（herelabel の subsection）、
+ * 位置は section の中の位置のまま続く（copyoffset）。だから同じ塊の中の参照は NASM が解き、塊をまたぐ参照は書き換えの項になる。
+ * 塊の一覧は周ごとに作り直し、中身、書き換えの項、印は最後の周で集める。
  */
 
 #include "compiler.h"
 
 #include "nasm.h"
 #include "nasmlib.h"
+#include "nctype.h"
 #include "error.h"
-#include "insns.h"
-#include "saa.h"
+#include "labels.h"
 #include "raa.h"
-#include "rbtree.h"
 #include "hashtbl.h"
 #include "stdscan.h"
 #include "eval.h"
+#include "quote.h"
+#include "srcfile.h"
+#include "macros.h"
+#include "cfiid.h"
 #include "outform.h"
-#include "outlib.h"
-#include "nos.h"
+#include "nosisa.h"
 
-#ifdef OF_NOS
+#include "common/nos.h"
+#include "common/nos_read.h"
 
-struct nos_sym;
+/* ---- 伸びる並び ---- */
 
-struct nos_chunk_sec {
-    struct nos_chunk_sec *next; /* chunks[] の順 */
-    char *sec_name;             /* NASM の section 名（再宣言の検索用。.NOBJ には出さない） */
-    char *attached_name;        /* NOS_CHUNK_ATTACHED の添付名。ほかは NULL */
-    uint64_t index;             /* chunks[] の添字 */
-    int32_t segment;            /* NASM のセグメント番号 */
-    uint64_t kind;              /* enum nos_chunk_kind */
-    uint64_t flags;             /* NOS_CHUNK_* */
-    uint64_t align;             /* 2 のべき乗（1 以上） */
-    struct SAA *data;           /* 中身。ZERO / THREAD_ZERO は NULL */
-    uint64_t bytes;             /* 論理サイズ */
-    struct SAA *relocs;         /* struct nos_reloc_rec */
-    uint64_t reloc_count;
-    struct rbtree *globals;     /* このチャンクに定義された NOS_SCOPE_IMAGE シンボル（キーは offset） */
-    bool anchor_used;           /* 無名ローカルチャンクアンカーを参照するリロケーションがあるか */
-    uint64_t anchor_index;      /* symbols[] 内のアンカー添字 */
-    int32_t line;               /* 宣言箇所 */
-    const char *file;
-
-    /* 書き出し時に決まる */
-    uint64_t data_offset;
-    uint64_t reloc_first;
-    uint64_t name_off;
-    uint64_t name_bytes;
-};
-
-struct nos_sym {
-    struct rbtree node;         /* チャンクの globals 木の節（先頭配置でキャスト復帰） */
-    struct nos_sym *next;       /* symbols[] の順 */
-    const char *name;           /* NASM ラベル管理が所有する文字列 */
-    struct nos_chunk_sec *chunk;/* NULL なら未定義（extern） */
-    uint64_t offset;            /* チャンク内オフセット（未定義は 0） */
-    uint64_t size;              /* 大きさ（0 可） */
-    uint64_t scope;             /* NOS_SCOPE_LOCAL / NOS_SCOPE_IMAGE */
-    uint64_t flags;             /* NOS_SYM_* */
-    char *import_lib;           /* NOS_SYM_IMPORT のライブラリー名 */
-    uint64_t import_flags;      /* NOS_IMPORT_OPTIONAL */
-    char *size_text;            /* 大きさの式（書き出し前に評価） */
-    int32_t line;
-    const char *file;
-
-    /* 書き出し時に決まる */
-    uint64_t index;             /* symbols[] の添字 */
-    uint64_t import_index;      /* imports[] の添字または NOS_NO_INDEX */
-};
-
-struct nos_reloc_rec {
-    uint64_t offset;
-    int64_t addend;
-    uint64_t kind;              /* enum nos_reloc_kind */
-    struct nos_chunk_sec *chunk;/* チャンクアンカー参照 */
-    struct nos_sym *symbol;     /* シンボル参照 */
-    bool no_symbol;             /* true なら NOS_NO_INDEX（THREAD_INDEX_RELATIVE32） */
-};
-
-struct nos_target {
-    struct nos_chunk_sec *chunk;
-    struct nos_sym *symbol;
-    int64_t delta;
-};
-
-/* section 指令の属性 */
-struct nos_attrs {
-    bool kind_given;
-    uint64_t kind;              /* enum nos_chunk_kind */
-    char *attached_name;        /* attached=<名>（一時所有） */
-    uint64_t align;             /* 0 なら未指定 */
-    uint64_t flags;             /* NOS_CHUNK_* */
-};
-
-/* global・extern・static の「:」の後ろの属性 */
-struct nos_special {
-    bool type_given;
-    bool is_function;
-    bool is_thread;
-    bool is_export;
-    bool is_repeatable;
-    bool is_optional;
-    char *import_lib;           /* import=<ライブラリー名>（一時所有） */
-    const char *size;           /* 大きさの式の先頭。NULL なら未指定 */
-};
-
-struct nos_strpool {
-    struct SAA *buf;
-    struct hash_table index;
-};
-
-struct nos_import_entry {
-    char *library;
-    uint64_t flags;
-    uint64_t lib_off;
-    uint64_t lib_bytes;
-};
-
-static struct nos_chunk_sec *nos_chunks;
-static struct nos_chunk_sec **nos_chunks_tail;
-static uint64_t nos_chunk_count;
-static struct hash_table nos_chunk_names;
-static struct RAA *nos_chunk_segments;   /* segment / 2 -> struct nos_chunk_sec */
-static int32_t nos_default_segment;      /* .text（初回使用時に生成） */
-
-static struct nos_sym *nos_symbols;
-static struct nos_sym **nos_symbols_tail;
-static struct RAA *nos_undefined_segments; /* segment / 2 -> 未定義 struct nos_sym */
-
-/* バックエンド予約の特殊セグメント（奇数：wrt の右辺に使える） */
-static int32_t nos_image_seg;            /* ..image */
-static int32_t nos_thread_seg;           /* ..thread */
-static int32_t nos_import_seg;           /* ..import */
-static int32_t nos_thread_index_seg;     /* ..thread_index */
-static int32_t nos_thread_direct_seg;    /* ..thread_direct */
-
-/* ---- チャンク種類と名前 ---- */
-
-static const struct {
-    const char *keyword;
-    uint64_t kind;
-} nos_kind_keywords[] = {
-    {"code",         NOS_CHUNK_CODE},
-    {"constant",     NOS_CHUNK_CONSTANT},
-    {"data",         NOS_CHUNK_DATA},
-    {"zero",         NOS_CHUNK_ZERO},
-    {"thread_data",  NOS_CHUNK_THREAD_DATA},
-    {"thread_zero",  NOS_CHUNK_THREAD_ZERO},
-    {"constructors", NOS_CHUNK_CONSTRUCTORS},
-    {"unwind",       NOS_CHUNK_UNWIND},
-};
-
-/* 種類を省略したときの既定セクション名対応（ports/nasm/README.md） */
-static const struct {
-    const char *prefix;
-    uint64_t kind;
-} nos_default_names[] = {
-    {".text",   NOS_CHUNK_CODE},
-    {".rodata", NOS_CHUNK_CONSTANT},
-    {".data",   NOS_CHUNK_DATA},
-    {".bss",    NOS_CHUNK_ZERO},
-    {".tdata",  NOS_CHUNK_THREAD_DATA},
-    {".tbss",   NOS_CHUNK_THREAD_ZERO},
-    {".unwind", NOS_CHUNK_UNWIND},
-};
-
-static const char *nos_kind_name(uint64_t kind)
-{
-    switch (kind) {
-    case NOS_CHUNK_CODE:         return "code";
-    case NOS_CHUNK_CONSTANT:     return "constant";
-    case NOS_CHUNK_DATA:         return "data";
-    case NOS_CHUNK_ZERO:         return "zero";
-    case NOS_CHUNK_THREAD_DATA:  return "thread_data";
-    case NOS_CHUNK_THREAD_ZERO:  return "thread_zero";
-    case NOS_CHUNK_CONSTRUCTORS: return "constructors";
-    case NOS_CHUNK_UNWIND:       return "unwind";
-    case NOS_CHUNK_ATTACHED:     return "attached";
-    }
-    panic();
-}
-
-static bool nos_chunk_is_zero(uint64_t kind)
-{
-    return kind == NOS_CHUNK_ZERO || kind == NOS_CHUNK_THREAD_ZERO;
-}
-
-static bool nos_chunk_is_thread(uint64_t kind)
-{
-    return kind == NOS_CHUNK_THREAD_DATA || kind == NOS_CHUNK_THREAD_ZERO;
-}
-
-static uint64_t nos_kind_default_align(uint64_t kind)
-{
-    switch (kind) {
-    case NOS_CHUNK_CODE:
-        return 16;
-    case NOS_CHUNK_CONSTANT:
-    case NOS_CHUNK_DATA:
-    case NOS_CHUNK_ZERO:
-    case NOS_CHUNK_THREAD_DATA:
-    case NOS_CHUNK_THREAD_ZERO:
-    case NOS_CHUNK_CONSTRUCTORS:
-    case NOS_CHUNK_UNWIND:
-        return 8;
-    case NOS_CHUNK_ATTACHED:
-        return 1;
-    }
-    panic();
-}
-
-/* name が prefix そのものか「prefix.」で始まれば true */
-static bool nos_name_matches_prefix(const char *name, const char *prefix)
-{
-    size_t n = strlen(prefix);
-    return !strncmp(name, prefix, n) && (name[n] == '\0' || name[n] == '.');
-}
-
-static bool nos_forbidden_section_name(const char *name)
-{
-    return nos_name_matches_prefix(name, ".init_array") ||
-           nos_name_matches_prefix(name, ".fini_array") ||
-           nos_name_matches_prefix(name, ".eh_frame") ||
-           !strncmp(name, ".debug_", 7) ||
-           !strcmp(name, ".debug") ||
-           !strncmp(name, "nos.", 4);
-}
-
-/* 外側の二重引用符 "..." があれば外したコピーを返す。空なら NULL。 */
-static char *nos_unquote_name(const char *value)
+static void *grow(void *at, size_t *cap, size_t need, size_t size)
 {
     size_t n;
 
-    if (!value || !*value)
-        return NULL;
-    n = strlen(value);
-    if (n >= 2 && value[0] == '"' && value[n - 1] == '"') {
-        value++;
-        n -= 2;
-    }
-    if (!n)
-        return NULL;
-    return nasm_strndup(value, n);
+    if (need <= *cap)
+        return at;
+    for (n = *cap ? *cap : 8; n < need; n *= 2)
+        ;
+    *cap = n;
+    return nasm_realloc(at, n * size);
 }
 
-static bool nos_parse_align(const char *text, uint64_t *out)
+#define VEC_OF(type) struct { type *at; size_t count, cap; }
+#define vec_push(v) ((v)->at = grow((v)->at, &(v)->cap, (v)->count + 1, sizeof *(v)->at), &(v)->at[(v)->count++])
+#define vec_free(v) (nasm_free((v)->at), (v)->at = NULL, (v)->count = (v)->cap = 0)
+
+struct bytes {
+    uint8_t *at;
+    size_t count, cap;
+};
+
+/* 名前の集合。owned なら、名前の記憶も自分の物 */
+struct names {
+    const char **at;
+    size_t count, cap;
+};
+
+/* b の [at, at + n) に data を書く（data が NULL なら 0）。b を越えれば、間を 0 で延ばす */
+static void bytes_write(struct bytes *b, size_t at, const void *data, size_t n)
 {
-    bool error = false;
-    int64_t v;
-    uint64_t u;
+    size_t end = at + n;
 
-    if (!text || !*text || text[0] == '-')
-        return false;
-    v = readnum(text, &error);
-    if (error)
-        return false;
-    u = (uint64_t)v;
-    if (!is_power2(u))
-        return false;
-    *out = u;
-    return true;
+    if (end > b->count) {
+        b->at = grow(b->at, &b->cap, end, 1);
+        memset(b->at + b->count, 0, end - b->count);
+        b->count = end;
+    }
+    if (data)
+        memcpy(b->at + at, data, n);
+    else
+        memset(b->at + at, 0, n);
 }
 
-static bool nos_str_equal(const char *a, const char *b)
-{
-    return (!a && !b) || (a && b && !strcmp(a, b));
-}
-
-/* ---- セクション（チャンク）管理 ---- */
-
-static struct nos_chunk_sec *nos_sect_by_name(const char *name)
-{
-    void **p = hash_find(&nos_chunk_names, name, NULL);
-    return p ? *p : NULL;
-}
-
-static struct nos_chunk_sec *nos_sect_new(const char *name, int32_t segment, const struct nos_attrs *a)
-{
-    struct hash_insert hi;
-    struct nos_chunk_sec *s;
-
-    nasm_new(s);
-    s->sec_name = nasm_strdup(name);
-    s->attached_name = a->attached_name ? nasm_strdup(a->attached_name) : NULL;
-    s->index = nos_chunk_count++;
-    s->segment = segment;
-    s->kind = a->kind;
-    s->flags = a->flags;
-    s->align = a->align ? a->align : nos_kind_default_align(a->kind);
-    if (!nos_chunk_is_zero(a->kind))
-        s->data = saa_init(1);
-    s->relocs = saa_init(sizeof(struct nos_reloc_rec));
-    s->anchor_index = NOS_NO_INDEX;
-    src_get(&s->line, &s->file);
-
-    *nos_chunks_tail = s;
-    nos_chunks_tail = &s->next;
-    hash_find(&nos_chunk_names, s->sec_name, &hi);
-    hash_add(&hi, s->sec_name, s);
-    nos_chunk_segments = raa_write_ptr(nos_chunk_segments, segment >> 1, s);
-    return s;
-}
-
-static struct nos_chunk_sec *nos_sect_at(int32_t segment)
-{
-    struct nos_chunk_sec *s;
-
-    if (segment == NO_SEG || (segment & 1))
-        return NULL;
-    s = raa_read_ptr(nos_chunk_segments, segment >> 1);
-    if (!s && segment == nos_default_segment) {
-        struct nos_attrs a;
-        nasm_zero(a);
-        a.kind_given = true;
-        a.kind = NOS_CHUNK_CODE;
-        s = nos_sect_new(".text", segment, &a);
-    }
-    return s;
-}
-
-static bool nos_parse_section_attr(const char *key, const char *value, struct nos_attrs *a)
-{
-    uint64_t kind = 0;
-
-    for (size_t i = 0; i < ARRAY_SIZE(nos_kind_keywords); i++) {
-        if (!nasm_stricmp(key, nos_kind_keywords[i].keyword)) {
-            kind = nos_kind_keywords[i].kind;
-            break;
-        }
-    }
-    if (!nasm_stricmp(key, "attached")) {
-        char *att = nos_unquote_name(value);
-        if (!att) {
-            nasm_nonfatal("attached= には空でない添付名が要る");
-            return false;
-        }
-        if (a->kind_given) {
-            nasm_free(att);
-            nasm_nonfatal("セクションの種類が二つ書かれている");
-            return false;
-        }
-        a->kind_given = true;
-        a->kind = NOS_CHUNK_ATTACHED;
-        a->attached_name = att;
-        return true;
-    }
-    if (kind) {
-        if (value) {
-            nasm_nonfatal("セクションの種類 `%s' は値を取らない", key);
-            return false;
-        }
-        if (a->kind_given) {
-            nasm_nonfatal("セクションの種類が二つ書かれている");
-            return false;
-        }
-        a->kind_given = true;
-        a->kind = kind;
-        return true;
-    }
-
-    if (!nasm_stricmp(key, "align")) {
-        uint64_t n;
-        if (!nos_parse_align(value, &n)) {
-            nasm_nonfatal("align= には 1 以上の 2 のべき乗を書く");
-            return false;
-        }
-        a->align = n;
-        return true;
-    }
-    if (!nasm_stricmp(key, "keep")) {
-        if (value) {
-            nasm_nonfatal("セクションの属性 `keep' は値を取らない");
-            return false;
-        }
-        a->flags |= NOS_CHUNK_KEEP;
-        return true;
-    }
-    if (!nasm_stricmp(key, "driver")) {
-        if (value) {
-            nasm_nonfatal("セクションの属性 `driver' は値を取らない");
-            return false;
-        }
-        a->flags |= NOS_CHUNK_DRIVER;
-        return true;
-    }
-    if (!nasm_stricmp(key, "driver_rules")) {
-        if (value) {
-            nasm_nonfatal("セクションの属性 `driver_rules' は値を取らない");
-            return false;
-        }
-        a->flags |= NOS_CHUNK_DRIVER_RULES;
-        return true;
-    }
-    if (!nasm_stricmp(key, "kernel")) {
-        if (value) {
-            nasm_nonfatal("セクションの属性 `kernel' は値を取らない");
-            return false;
-        }
-        a->flags |= NOS_CHUNK_KERNEL;
-        return true;
-    }
-    if (!nasm_stricmp(key, "forwards")) {
-        if (value) {
-            nasm_nonfatal("セクションの属性 `forwards' は値を取らない");
-            return false;
-        }
-        a->flags |= NOS_CHUNK_FORWARDS;
-        return true;
-    }
-
-    nasm_nonfatal("セクションの属性 `%s' は -f nos に存在しない", key);
-    return false;
-}
-
-static bool nos_attrs_parse(char *p, struct nos_attrs *a)
-{
-    nasm_zero(*a);
-    while (*(p = nasm_skip_spaces(p))) {
-        char *end = nasm_skip_word(p);
-        char *value;
-
-        if (*end)
-            *end++ = '\0';
-        value = strchr(p, '=');
-        if (value)
-            *value++ = '\0';
-        if (!nos_parse_section_attr(p, value, a)) {
-            nasm_free(a->attached_name);
-            a->attached_name = NULL;
-            return false;
-        }
-        p = end;
-    }
-    return true;
-}
-
-static bool nos_attrs_complete(const char *name, struct nos_attrs *a)
-{
-    if (nos_forbidden_section_name(name)) {
-        nasm_nonfatal("セクション名 `%s' は -f nos で禁止されている", name);
-        return false;
-    }
-    if (!a->kind_given) {
-        for (size_t i = 0; i < ARRAY_SIZE(nos_default_names); i++) {
-            if (nos_name_matches_prefix(name, nos_default_names[i].prefix)) {
-                a->kind = nos_default_names[i].kind;
-                a->kind_given = true;
-                break;
-            }
-        }
-        if (!a->kind_given) {
-            nasm_nonfatal("セクション `%s' の種類が名前から決まらないので、種類を属性で書く", name);
-            return false;
-        }
-    }
-    return true;
-}
-
-/* 再宣言：書いた属性は元の宣言と一致していること。align は大きい方へ広げる。 */
-static bool nos_sect_redeclare(struct nos_chunk_sec *s, const struct nos_attrs *a)
-{
-    bool ok = true;
-
-    if (a->kind_given) {
-        ok &= (a->kind == s->kind) && nos_str_equal(a->attached_name, s->attached_name);
-    }
-    if (a->flags & ~s->flags)
-        ok = false;
-    if (!ok) {
-        nasm_nonfatal("セクション `%s' の属性が前の宣言と違う", s->sec_name);
-        return false;
-    }
-    if (a->align > s->align)
-        s->align = a->align;
-    return true;
-}
-
-static int32_t nos_section(char *name, int *bits)
-{
-    struct nos_attrs a;
-    struct nos_chunk_sec *s;
-    char *attrs;
-    int32_t seg;
-
-    if (!name) {
-        *bits = 64;
-        return nos_default_segment;
-    }
-
-    attrs = nasm_skip_word(name);
-    if (*attrs)
-        *attrs++ = '\0';
-    if (!nos_attrs_parse(attrs, &a))
-        return NO_SEG;
-
-    s = nos_sect_by_name(name);
-    if (s) {
-        bool ok = nos_sect_redeclare(s, &a);
-        nasm_free(a.attached_name);
-        return ok ? s->segment : NO_SEG;
-    }
-    if (!nos_attrs_complete(name, &a)) {
-        nasm_free(a.attached_name);
-        return NO_SEG;
-    }
-    seg = !strcmp(name, ".text") ? nos_default_segment : seg_alloc();
-    s = nos_sect_new(name, seg, &a);
-    nasm_free(a.attached_name);
-    return s->segment;
-}
-
-static void nos_sectalign(int32_t segment, unsigned int value)
-{
-    struct nos_chunk_sec *s = nos_sect_at(segment);
-
-    if (s && value && is_power2(value) && (uint64_t)value > s->align)
-        s->align = value;
-}
-
-/* ---- シンボル ---- */
-
-static bool nos_tok_eq(const char *p, size_t n, const char *word)
-{
-    return n == strlen(word) && !nasm_strnicmp(p, word, n);
-}
-
-static bool nos_tok_prefix(const char *p, size_t n, const char *prefix)
-{
-    size_t m = strlen(prefix);
-    return n >= m && !nasm_strnicmp(p, prefix, m);
-}
-
-/* 禁止されたシンボル属性語（ELF/UNIX 系の visibility や weak 等を明示エラーにする） */
-static bool nos_forbidden_sym_attr(const char *p, size_t n)
-{
-    static const char *const banned[] = {
-        "weak", "common", "hidden", "protected", "internal",
-        "default", "exportable", "image", "tls", "object", "notype",
-    };
-
-    for (size_t i = 0; i < ARRAY_SIZE(banned); i++) {
-        if (nos_tok_eq(p, n, banned[i]))
-            return true;
-    }
-    return false;
-}
-
-/* global/extern/static の「:」の後ろを読む。空白または「:」で区切り、属性の後ろは大きさの式。 */
-static bool nos_special_parse(const char *name, const char *special, struct nos_special *sp)
-{
-    const char *p = special ? special : "";
-
-    nasm_zero(*sp);
-    for (;;) {
-        const char *end;
-        size_t n;
-
-        while (*p && (nasm_isspace(*p) || *p == ':'))
-            p++;
-        if (!*p)
-            break;
-
-        end = p;
-        while (*end && !nasm_isspace(*end) && *end != ':')
-            end++;
-        n = (size_t)(end - p);
-
-        if (nos_tok_eq(p, n, "function")) {
-            if (sp->type_given) {
-                nasm_nonfatal("シンボル `%s' の種別（function/data/thread）が重複している", name);
-                goto fail;
-            }
-            sp->type_given = true;
-            sp->is_function = true;
-        } else if (nos_tok_eq(p, n, "data")) {
-            if (sp->type_given) {
-                nasm_nonfatal("シンボル `%s' の種別（function/data/thread）が重複している", name);
-                goto fail;
-            }
-            sp->type_given = true;
-        } else if (nos_tok_eq(p, n, "thread")) {
-            if (sp->type_given) {
-                nasm_nonfatal("シンボル `%s' の種別（function/data/thread）が重複している", name);
-                goto fail;
-            }
-            sp->type_given = true;
-            sp->is_thread = true;
-        } else if (nos_tok_eq(p, n, "export")) {
-            if (sp->is_export) {
-                nasm_nonfatal("シンボル `%s' に export が重複している", name);
-                goto fail;
-            }
-            sp->is_export = true;
-        } else if (nos_tok_eq(p, n, "repeatable")) {
-            if (sp->is_repeatable) {
-                nasm_nonfatal("シンボル `%s' に repeatable が重複している", name);
-                goto fail;
-            }
-            sp->is_repeatable = true;
-        } else if (nos_tok_eq(p, n, "optional")) {
-            if (sp->is_optional) {
-                nasm_nonfatal("シンボル `%s' に optional が重複している", name);
-                goto fail;
-            }
-            sp->is_optional = true;
-        } else if (nos_tok_eq(p, n, "import")) {
-            nasm_nonfatal("シンボル `%s' の import には =ライブラリー名 が要る", name);
-            goto fail;
-        } else if (nos_tok_prefix(p, n, "import=")) {
-            char *raw = nasm_strndup(p + 7, n - 7);
-            char *lib = nos_unquote_name(raw);
-            nasm_free(raw);
-            if (!lib) {
-                nasm_nonfatal("シンボル `%s' の import= には空でないライブラリー名が要る", name);
-                goto fail;
-            }
-            if (sp->import_lib) {
-                nasm_free(lib);
-                nasm_nonfatal("シンボル `%s' に import= が重複している", name);
-                goto fail;
-            }
-            sp->import_lib = lib;
-        } else if (nos_forbidden_sym_attr(p, n)) {
-            nasm_nonfatal("シンボル `%s' の属性 `%.*s' は -f nos に存在しない", name, (int)n, p);
-            goto fail;
-        } else {
-            /* 残りは大きさの式（式そのものは ':' を含まない） */
-            sp->size = p;
-            break;
-        }
-
-        p = end;
-    }
-    return true;
-
-fail:
-    nasm_free(sp->import_lib);
-    sp->import_lib = NULL;
-    return false;
-}
-
-static bool nos_is_backend_special_name(const char *name)
-{
-    return !strcmp(name, "..image") ||
-           !strcmp(name, "..thread") ||
-           !strcmp(name, "..import") ||
-           !strcmp(name, "..thread_index") ||
-           !strcmp(name, "..thread_direct");
-}
-
-static void nos_symdef(char *name, int32_t segment, int64_t offset, int is_global, char *special)
-{
-    struct nos_special sp;
-    struct nos_chunk_sec *s;
-    struct nos_sym *y;
-    bool undefined;
-    bool is_thread_chunk;
-    uint64_t flags = 0;
-
-    if (name[0] == '.' && name[1] == '.') {
-        if (name[2] != '@' && !nos_is_backend_special_name(name))
-            nasm_nonfatal("知らない特別なシンボル `%s'", name);
-        return;
-    }
-    if (is_global == 3)
-        return; /* 大きさの式は書き出し前の nos_symbols_finish() で評価する */
-    if (is_global == 2) {
-        nasm_nonfatal("common のシンボル `%s' は .NOS に無い", name);
-        return;
-    }
-    if (segment != NO_SEG && (segment & 1)) {
-        nasm_nonfatal("シンボル `%s' の値はセグメントで、.NOS に無い", name);
-        return;
-    }
-
-    s = nos_sect_at(segment);
-    undefined = !s && segment != NO_SEG;
-
-    if (undefined && raa_read_ptr(nos_undefined_segments, segment >> 1)) {
-        if (is_global)
-            nasm_nonfatal("`%s' は未定義シンボルの別名で、.NOS のシンボル表に書けない", name);
-        return;
-    }
-    if (segment == NO_SEG) {
-        if (is_global)
-            nasm_nonfatal("絶対シンボル `%s' は .NOS のシンボル表に置けない", name);
-        return; /* ローカルの equ 定数はシンボル表に入れない */
-    }
-
-    if (!nos_special_parse(name, special, &sp))
-        return;
-
-    /* 属性の整合検査 */
-    if (sp.is_export && (!is_global || undefined)) {
-        nasm_nonfatal("export は定義済みの global シンボル `%s' にだけ付けられる", name);
-        goto fail;
-    }
-    if (sp.is_repeatable && (!is_global || undefined)) {
-        nasm_nonfatal("repeatable は定義済みの global シンボル `%s' にだけ付けられる", name);
-        goto fail;
-    }
-    if (sp.import_lib && (!is_global || !undefined)) {
-        nasm_nonfatal("import= は extern シンボル `%s' にだけ付けられる", name);
-        goto fail;
-    }
-    if (sp.is_optional && !sp.import_lib) {
-        nasm_nonfatal("optional は extern シンボル `%s' の import= と併用する", name);
-        goto fail;
-    }
-    if (sp.size && undefined) {
-        nasm_nonfatal("未定義のシンボル `%s' に大きさは書けない", name);
-        goto fail;
-    }
-
-    is_thread_chunk = s && nos_chunk_is_thread(s->kind);
-    if (is_thread_chunk) {
-        if (sp.type_given && !sp.is_thread) {
-            nasm_nonfatal("スレッドチャンクのシンボル `%s' は thread でなければならない", name);
-            goto fail;
-        }
-        flags |= NOS_SYM_THREAD;
-    } else if (!undefined && sp.is_thread) {
-        nasm_nonfatal("シンボル `%s' はスレッドチャンクの外にあるため thread にできない", name);
-        goto fail;
-    } else {
-        if (sp.is_function)
-            flags |= NOS_SYM_FUNCTION;
-        if (sp.is_thread)
-            flags |= NOS_SYM_THREAD;
-    }
-
-    if (!undefined) {
-        if (offset < 0) {
-            nasm_nonfatal("シンボル `%s' のオフセットが負", name);
-            goto fail;
-        }
-        flags |= NOS_SYM_DEFINED;
-    }
-    if (sp.is_export)
-        flags |= NOS_SYM_EXPORT;
-    if (sp.is_repeatable)
-        flags |= NOS_SYM_REPEATABLE;
-    if (sp.import_lib)
-        flags |= NOS_SYM_IMPORT;
-
-    nasm_new(y);
-    y->name = name;
-    y->chunk = s;
-    y->offset = undefined ? 0 : (uint64_t)offset;
-    y->scope = is_global ? NOS_SCOPE_IMAGE : NOS_SCOPE_LOCAL;
-    y->flags = flags;
-    y->import_lib = sp.import_lib;
-    y->import_flags = sp.is_optional ? NOS_IMPORT_OPTIONAL : 0;
-    y->size_text = sp.size ? nasm_strdup(sp.size) : NULL;
-    y->import_index = NOS_NO_INDEX;
-    src_get(&y->line, &y->file);
-
-    if (s && y->scope == NOS_SCOPE_IMAGE) {
-        y->node.key = y->offset;
-        s->globals = rb_insert(s->globals, &y->node);
-    }
-    if (undefined)
-        nos_undefined_segments = raa_write_ptr(nos_undefined_segments, segment >> 1, y);
-
-    *nos_symbols_tail = y;
-    nos_symbols_tail = &y->next;
-    return;
-
-fail:
-    nasm_free(sp.import_lib);
-}
-
-/* ---- 出力・リロケーション ---- */
-
-static bool nos_all_zero(const uint8_t *p, uint64_t n)
-{
-    while (n--) {
-        if (*p++)
-            return false;
-    }
-    return true;
-}
-
-static void nos_put(struct nos_chunk_sec *s, const void *data, uint64_t size)
-{
-    if (!nos_chunk_is_zero(s->kind))
-        saa_wbytes(s->data, data, size);
-    else if (data && !nos_all_zero(data, size))
-        nasm_nonfatal("%s のチャンク `%s' に 0 でない中身は置けない", nos_kind_name(s->kind), s->sec_name);
-    s->bytes += size;
-}
-
-static void nos_reloc_add(struct nos_chunk_sec *s, const struct nos_reloc_rec *r)
-{
-    struct nos_reloc_rec *e = saa_wstruct(s->relocs);
-
-    *e = *r;
-    s->reloc_count++;
-    if (r->chunk)
-        r->chunk->anchor_used = true;
-}
-
-/* 命令テンプレートがメモリーオペランドを持つか（call/jmp/jcc の直接分岐を除外するため） */
-static bool nos_has_mem_operand(const struct itemplate *itemp)
-{
-    if (!itemp)
-        return false;
-    for (int i = 0; i < itemp->operands; i++) {
-        if (is_class(REGMEM, itemp->opd[i]) && !is_class(REGISTER, itemp->opd[i]))
-            return true;
-    }
-    return false;
-}
-
-static bool nos_is_special_seg(int32_t seg)
-{
-    return seg == nos_image_seg ||
-           seg == nos_thread_seg ||
-           seg == nos_import_seg ||
-           seg == nos_thread_index_seg ||
-           seg == nos_thread_direct_seg;
-}
-
-static bool nos_resolve_target(int32_t segment, int64_t offset, bool located, struct nos_target *t)
-{
-    struct nos_chunk_sec *s;
-    struct rbtree *global;
-
-    nasm_zero(*t);
-    if (segment == NO_SEG) {
-        nasm_nonfatal("絶対アドレスを指すリロケーションは .NOS に無い");
-        return false;
-    }
-    if (nos_is_special_seg(segment) || (segment & 1)) {
-        nasm_nonfatal("特別なシンボルまたはセグメントを直接参照対象にはできない");
-        return false;
-    }
-
-    s = nos_sect_at(segment);
-    if (!s) {
-        t->symbol = raa_read_ptr(nos_undefined_segments, segment >> 1);
-        if (!t->symbol) {
-            nasm_nonfatal("未解決の参照先セグメント");
-            return false;
-        }
-        t->delta = offset;
-        return true;
-    }
-
-    global = (located && offset >= 0) ? rb_search_exact(s->globals, (uint64_t)offset) : NULL;
-    if (global) {
-        t->symbol = (struct nos_sym *)global;
-        t->delta = 0;
-        return true;
-    }
-
-    t->chunk = s;
-    t->delta = offset;
-    return true;
-}
-
-static void nos_reference(struct nos_chunk_sec *s, const struct out_data *d)
-{
-    struct nos_target t;
-    struct nos_reloc_rec r;
-    const struct nos_chunk_sec *target_chunk;
-    bool is_thread_target;
-    bool is_import_target;
-    bool located;
-
-    nos_put(s, NULL, d->size);
-
-    if (nos_chunk_is_zero(s->kind) || s->kind == NOS_CHUNK_ATTACHED) {
-        nasm_nonfatal("%s のチャンク `%s' はリロケーションを持てない", nos_kind_name(s->kind), s->sec_name);
-        return;
-    }
-
-    /* 1. ..thread_index（[rel ..thread_index] または [rel 0 wrt ..thread_index]） */
-    if (d->tsegment == nos_thread_index_seg || d->twrt == nos_thread_index_seg) {
-        if (d->twrt != NO_SEG && d->twrt != nos_thread_index_seg) {
-            nasm_nonfatal("..thread_index とほかの wrt は併用できない");
-            return;
-        }
-        if (d->type != OUT_RELADDR || d->size != 4 || !nos_has_mem_operand(d->itemp)) {
-            nasm_nonfatal("..thread_index は 4 byte の RIP 相対メモリー参照（[rel ..thread_index]）だけ");
-            return;
-        }
-        if (d->twrt == nos_thread_index_seg && d->tsegment != NO_SEG && d->tsegment != nos_thread_index_seg) {
-            nasm_nonfatal("wrt ..thread_index はシンボルを取らない");
-            return;
-        }
-        nasm_zero(r);
-        r.offset = (uint64_t)d->loc.offset;
-        r.no_symbol = true;
-        r.kind = NOS_RELOC_THREAD_INDEX_RELATIVE32;
-        r.addend = (int64_t)d->toffset + (d->loc.offset + 4) - d->relbase;
-        nos_reloc_add(s, &r);
-        return;
-    }
-
-    /* 2. wrt の種類を確認 */
-    if (d->twrt != NO_SEG &&
-        d->twrt != nos_image_seg &&
-        d->twrt != nos_thread_seg &&
-        d->twrt != nos_import_seg &&
-        d->twrt != nos_thread_direct_seg) {
-        nasm_nonfatal("-f nos の wrt に書けるのは ..image・..thread・..import・..thread_index・..thread_direct だけ");
-        return;
-    }
-
-    located = (d->type == OUT_ADDRESS) || (d->itemp != NULL && d->relbase != 0);
-    if (!nos_resolve_target(d->tsegment, (int64_t)d->toffset, located, &t))
-        return;
-
-    target_chunk = t.chunk ? t.chunk : t.symbol->chunk;
-    is_thread_target = (target_chunk && nos_chunk_is_thread(target_chunk->kind)) ||
-                       (!target_chunk && t.symbol && (t.symbol->flags & NOS_SYM_THREAD));
-    is_import_target = !target_chunk && t.symbol && (t.symbol->flags & NOS_SYM_IMPORT);
-
-    if (target_chunk && target_chunk->kind == NOS_CHUNK_ATTACHED) {
-        nasm_nonfatal("マップしない attached チャンク `%s' のアドレスは参照できない", target_chunk->sec_name);
-        return;
-    }
-
-    nasm_zero(r);
-    r.offset = (uint64_t)d->loc.offset;
-    r.chunk = t.chunk;
-    r.symbol = t.symbol;
-
-    if (d->twrt == nos_image_seg) {
-        if (d->type != OUT_ADDRESS || d->size != 8) {
-            nasm_nonfatal("wrt ..image は 8 byte のアドレス値（dq）だけ");
-            return;
-        }
-        if (is_thread_target) {
-            nasm_nonfatal("スレッドローカルのシンボルに wrt ..image は使えない");
-            return;
-        }
-        r.kind = NOS_RELOC_IMAGE64;
-        r.addend = t.delta;
-    } else if (d->twrt == nos_thread_seg) {
-        if (d->type != OUT_ADDRESS || (d->size != 4 && d->size != 8)) {
-            nasm_nonfatal("wrt ..thread は 4 byte か 8 byte のオフセット値だけ");
-            return;
-        }
-        if (!is_thread_target || is_import_target) {
-            nasm_nonfatal("wrt ..thread の対象は同一イメージのスレッドローカルシンボルだけ");
-            return;
-        }
-        r.kind = (d->size == 4) ? NOS_RELOC_THREAD32 : NOS_RELOC_THREAD64;
-        r.addend = t.delta;
-    } else if (d->twrt == nos_thread_direct_seg) {
-        if (d->type != OUT_ADDRESS || d->size != 4) {
-            nasm_nonfatal("wrt ..thread_direct は 4 byte のオフセット値だけ");
-            return;
-        }
-        if (!is_thread_target || is_import_target) {
-            nasm_nonfatal("wrt ..thread_direct の対象は同一イメージのスレッドローカルシンボルだけ");
-            return;
-        }
-        r.kind = NOS_RELOC_THREAD_DIRECT32;
-        r.addend = t.delta;
-    } else if (d->twrt == nos_import_seg) {
-        if (d->type != OUT_RELADDR || d->size != 4 || !nos_has_mem_operand(d->itemp)) {
-            nasm_nonfatal("wrt ..import は 4 byte の RIP 相対メモリー参照（call/mov [rel x wrt ..import]）だけ");
-            return;
-        }
-        if (!is_import_target) {
-            nasm_nonfatal("wrt ..import の対象は extern 名前:import=<ライブラリー> シンボルだけ");
-            return;
-        }
-        r.kind = NOS_RELOC_IMPORT_RELATIVE32;
-        r.addend = t.delta + (d->loc.offset + 4) - d->relbase;
-    } else if (d->type == OUT_ADDRESS) {
-        if (is_thread_target) {
-            nasm_nonfatal("スレッドローカルのシンボルは wrt ..thread か wrt ..thread_direct で参照する");
-            return;
-        }
-        if (d->size != 8) {
-            nasm_nonfatal("%d byte の絶対参照は .NOS に無い（64 bit のみ）", (int)d->size);
-            return;
-        }
-        r.kind = NOS_RELOC_ABSOLUTE64;
-        r.addend = t.delta;
-    } else {
-        /* OUT_RELADDR, twrt == NO_SEG */
-        if (is_thread_target) {
-            nasm_nonfatal("スレッドローカルのシンボルは RIP 相対参照できない");
-            return;
-        }
-        if (d->size == 4) {
-            r.kind = NOS_RELOC_RELATIVE32;
-            r.addend = t.delta + (d->loc.offset + 4) - d->relbase;
-        } else if (d->size == 8) {
-            r.kind = NOS_RELOC_RELATIVE64;
-            r.addend = t.delta + d->loc.offset - d->relbase;
-        } else {
-            nasm_nonfatal("%d byte の相対参照は .NOS に無い", (int)d->size);
-            return;
-        }
-    }
-
-    nos_reloc_add(s, &r);
-}
-
-static void nos_out(const struct out_data *d)
-{
-    struct nos_chunk_sec *s = nos_sect_at(d->loc.segment);
-
-    nasm_assert(s && (uint64_t)d->loc.offset == s->bytes);
-    switch (d->type) {
-    case OUT_RAWDATA:
-        nos_put(s, d->data, d->size);
-        break;
-    case OUT_ZERODATA:
-        nos_put(s, NULL, d->size);
-        break;
-    case OUT_RESERVE:
-        if (!nos_chunk_is_zero(s->kind))
-            nasm_warn(WARN_ZEROING, "中身を持つチャンク `%s' の RES は 0 で埋める", s->sec_name);
-        nos_put(s, NULL, d->size);
-        break;
-    case OUT_ADDRESS:
-    case OUT_RELADDR:
-        nos_reference(s, d);
-        break;
-    case OUT_SEGMENT:
-        if (d->tsegment == nos_thread_index_seg)
-            nasm_nonfatal("..thread_index は [rel ..thread_index] として RIP 相対で参照する");
-        else
-            nasm_nonfatal("セグメントの値は .NOS に無い");
-        nos_put(s, NULL, d->size);
-        break;
-    case OUT_REL1ADR:
-    case OUT_REL2ADR:
-    case OUT_REL4ADR:
-    case OUT_REL8ADR:
-        panic();
-    }
-}
-
-/* ---- 検査と書き出し ---- */
-
-static void nos_symbols_finish(void)
-{
-    int32_t line;
-    const char *file;
-
-    src_get(&line, &file);
-    for (struct nos_sym *y = nos_symbols; y; y = y->next) {
-        struct tokenval tv;
-        expr *e;
-
-        src_set(y->line, y->file);
-        if (y->chunk && y->offset > y->chunk->bytes)
-            nasm_nonfatal("シンボル `%s' のオフセット %" PRIu64 " がチャンク `%s' の外を指す",
-                          y->name, y->offset, y->chunk->sec_name);
-        if (!y->size_text)
-            continue;
-        stdscan_reset(y->size_text);
-        tv.t_type = TOKEN_INVALID;
-        e = evaluate(stdscan, NULL, &tv, NULL, true, NULL);
-        if (!e)
-            continue;
-        if (tv.t_type != TOKEN_EOS || !is_simple(e) || reloc_value(e) < 0)
-            nasm_nonfatal("シンボル `%s' の大きさは 0 以上の定数式で書く", y->name);
-        else
-            y->size = (uint64_t)reloc_value(e);
-    }
-    src_set(line, file);
-}
-
-/* NOS_CHUNK_UNWIND（struct nos_obj_unwind、80 byte）の静的検査 */
-static void nos_unwind_check(const struct nos_chunk_sec *s)
-{
-    uint64_t records = s->bytes / sizeof(struct nos_obj_unwind);
-    bool *has_start = nasm_zalloc(records ? records : 1);
-    bool *has_scope = nasm_zalloc(records ? records : 1);
-    const struct nos_reloc_rec *r;
-
-    if (s->bytes % sizeof(struct nos_obj_unwind))
-        nasm_nonfatal("unwind チャンク `%s' の大きさが %zu byte の倍数でない",
-                      s->sec_name, sizeof(struct nos_obj_unwind));
-    if (s->align < 8)
-        nasm_nonfatal("unwind チャンク `%s' のアラインメントは 8 以上", s->sec_name);
-
-    saa_rewind(s->relocs);
-    while ((r = saa_rstruct(s->relocs))) {
-        uint64_t field = r->offset % sizeof(struct nos_obj_unwind);
-        uint64_t rec = r->offset / sizeof(struct nos_obj_unwind);
-        const struct nos_chunk_sec *target = r->chunk ? r->chunk : (r->symbol ? r->symbol->chunk : NULL);
-
-        if (r->kind != NOS_RELOC_IMAGE64 ||
-            (field != offsetof(struct nos_obj_unwind, start) &&
-             field != offsetof(struct nos_obj_unwind, scope))) {
-            nasm_nonfatal("unwind チャンク `%s' のリロケーションは start と scope の欄の IMAGE64 だけ", s->sec_name);
-            continue;
-        }
-        if (r->symbol && (r->symbol->flags & NOS_SYM_IMPORT)) {
-            nasm_nonfatal("unwind チャンク `%s' からインポートシンボル `%s' は指せない",
-                          s->sec_name, r->symbol->name);
-            continue;
-        }
-        if (rec >= records)
-            continue;
-        if (field == offsetof(struct nos_obj_unwind, start)) {
-            if (target && target->kind != NOS_CHUNK_CODE)
-                nasm_nonfatal("unwind チャンク `%s' の start は code チャンクを指す", s->sec_name);
-            has_start[rec] = true;
-        } else {
-            if (target && target->kind != NOS_CHUNK_CONSTANT)
-                nasm_nonfatal("unwind チャンク `%s' の scope は constant チャンクを指す", s->sec_name);
-            has_scope[rec] = true;
-        }
-    }
-
-    if (s->data) {
-        saa_rewind(s->data);
-        for (uint64_t i = 0; i < records; i++) {
-            struct nos_obj_unwind u;
-            saa_rnbytes(s->data, &u, sizeof u);
-            if (!has_start[i])
-                nasm_nonfatal("unwind チャンク `%s' の %" PRIu64 " 番目の記録の start に IMAGE64 リロケーションがない",
-                              s->sec_name, i);
-            if (!le64toh(u.length))
-                nasm_nonfatal("unwind チャンク `%s' の %" PRIu64 " 番目の記録の length が 0",
-                              s->sec_name, i);
-            if (le64toh(u.frame) & 6)
-                nasm_nonfatal("unwind チャンク `%s' の %" PRIu64 " 番目の記録の frame の bit 2〜1 が 0 でない",
-                              s->sec_name, i);
-            if (!has_scope[i] && le64toh(u.scope))
-                nasm_nonfatal("unwind チャンク `%s' の %" PRIu64 " 番目の記録の scope に値があるのにリロケーションがない",
-                              s->sec_name, i);
-        }
-    }
-
-    nasm_free(has_start);
-    nasm_free(has_scope);
-}
-
-static void nos_constructors_check(const struct nos_chunk_sec *s)
-{
-    const struct nos_reloc_rec *r;
-
-    if (s->bytes % 8)
-        nasm_nonfatal("constructors チャンク `%s' の大きさが 8 の倍数でない", s->sec_name);
-    if (s->align < 8)
-        nasm_nonfatal("constructors チャンク `%s' のアラインメントは 8 以上", s->sec_name);
-    saa_rewind(s->relocs);
-    while ((r = saa_rstruct(s->relocs))) {
-        if ((r->offset % 8) != 0 ||
-            (r->kind != NOS_RELOC_IMAGE64 && r->kind != NOS_RELOC_ABSOLUTE64)) {
-            nasm_nonfatal("constructors チャンク `%s' のリロケーションは 8 byte 整列の IMAGE64 か ABSOLUTE64 だけ",
-                          s->sec_name);
-        }
-    }
-}
-
-static void nos_chunks_check(void)
-{
-    int32_t line;
-    const char *file;
-
-    src_get(&line, &file);
-    for (struct nos_chunk_sec *s = nos_chunks; s; s = s->next) {
-        src_set(s->line, s->file);
-        if (s->kind == NOS_CHUNK_UNWIND)
-            nos_unwind_check(s);
-        else if (s->kind == NOS_CHUNK_CONSTRUCTORS)
-            nos_constructors_check(s);
-    }
-    src_set(line, file);
-}
-
-static void nos_strpool_init(struct nos_strpool *pool)
-{
-    nasm_zero(*pool);
-    pool->buf = saa_init(1);
-}
-
-static void nos_strpool_free(struct nos_strpool *pool)
-{
-    hash_free(&pool->index);
-    saa_free(pool->buf);
-}
-
-/* UTF-8 バイト列を文字列プールへ追加（重複排除、NUL 終端は不要） */
-static void nos_strpool_add(struct nos_strpool *pool, const char *text, uint64_t *off, uint64_t *bytes)
-{
-    struct hash_insert hi;
-    void **p;
-    size_t len;
-    uint64_t at;
-
-    if (!text || !*text) {
-        *off = 0;
-        *bytes = 0;
-        return;
-    }
-    len = strlen(text);
-    p = hash_findb(&pool->index, text, len, &hi);
-    if (p) {
-        *off = (uint64_t)(uintptr_t)*p;
-        *bytes = (uint64_t)len;
-        return;
-    }
-    at = pool->buf->datalen;
-    saa_wbytes(pool->buf, text, len);
-    hash_add(&hi, text, (void *)(uintptr_t)at);
-    *off = at;
-    *bytes = (uint64_t)len;
-}
-
-static uint64_t nos_align_to(uint64_t x, uint64_t align)
+static uint64_t align_up(uint64_t x, uint64_t align)
 {
     return (x + align - 1) & ~(align - 1);
 }
 
-static void nos_write(void)
+/* 集合に名前を足す。同じ名前があれば足さず、false を返す */
+static bool names_add(struct names *set, const char *name)
 {
-    struct nos_strpool strpool;
-    struct SAA *chunks_buf = saa_init(sizeof(struct nos_chunk));
-    struct SAA *symbols_buf = saa_init(sizeof(struct nos_symbol));
-    struct SAA *relocs_buf = saa_init(sizeof(struct nos_relocation));
-    struct SAA *imports_buf = saa_init(sizeof(struct nos_obj_import));
-    struct SAA *import_list = saa_init(sizeof(struct nos_import_entry));
-    uint64_t symbol_count = 0;
-    uint64_t reloc_count = 0;
-    uint64_t import_count = 0;
-    uint64_t pos;
-    uint64_t chunks_off, symbols_off, relocs_off, imports_off, strings_off, file_end;
-    struct nos_object_head head;
+    size_t i;
 
-    nos_strpool_init(&strpool);
+    for (i = 0; i < set->count; i++)
+        if (!strcmp(set->at[i], name))
+            return false;
+    *vec_push(set) = name;
+    return true;
+}
 
-    /* 1. 添付チャンクの名前を文字列プールへ登録 */
-    for (struct nos_chunk_sec *s = nos_chunks; s; s = s->next) {
-        if (s->kind == NOS_CHUNK_ATTACHED && s->attached_name)
-            nos_strpool_add(&strpool, s->attached_name, &s->name_off, &s->name_bytes);
+static void names_free_owned(struct names *set)
+{
+    size_t i;
+
+    for (i = 0; i < set->count; i++)
+        nasm_free((char *)set->at[i]);
+    vec_free(set);
+}
+
+/* ---- 誤りと字句 ---- */
+
+/* 覚えておいた場所の誤り */
+static void printf_func(2, 3) error_at(struct src_location where, const char *fmt, ...)
+{
+    struct src_location old = src_update(where);
+    va_list ap;
+
+    va_start(ap, fmt);
+    nasm_verror(ERR_NONFATAL, fmt, ap);
+    va_end(ap);
+    src_update(old);
+}
+
+/* 空白で区切った語を一つ取る。引用した文字列の中の空白では区切らない。語が無ければ false */
+static bool next_word(const char **p, const char **word, size_t *len)
+{
+    const char *s = nasm_skip_spaces(*p), *e = s;
+
+    if (!*s)
+        return false;
+    while (*e && !nasm_isspace(*e)) {
+        if (nasm_isquote(*e)) {
+            const char *close = nasm_skip_string(e);
+
+            e = *close ? close + 1 : close;
+        } else {
+            e++;
+        }
+    }
+    *word = s;
+    *len = e - s;
+    *p = e;
+    return true;
+}
+
+/* text[0, len) が引用した文字列一つなら、中身（空でない UTF-8、0 の byte を含まない）を nasm_strndup して返す。違えば NULL */
+static char *unquote(const char *text, size_t len)
+{
+    char *copy, *end;
+    size_t n;
+
+    if (!len || !nasm_isquote(*text))
+        return NULL;
+    copy = nasm_strndup(text, len);
+    n = nasm_unquote(copy, &end);
+    if (*end != *text || end + 1 != copy + len || memchr(copy, '\0', n) ||
+        !nos_text_valid((const uint8_t *)copy, n)) {
+        nasm_free(copy);
+        return NULL;
+    }
+    return copy;
+}
+
+/* ---- section と塊 ---- */
+
+struct chunk;
+
+struct reloc {
+    uint64_t kind;              /* enum nos_reloc_kind */
+    int64_t place;              /* 場所。section の中の位置（作った塊は塊の中の位置） */
+    int32_t tsegment;           /* 相手の segment。THREAD_INDEX_RELATIVE32 は NO_SEG */
+    int64_t toffset;            /* 相手の segment の中の位置 */
+    int64_t extra;              /* 加数に足す、命令の形から来る値（5.4） */
+    bool word;                  /* wrt ..word：相手は塊でなく、インポートか道の基の名前そのもの */
+    struct src_location where;
+
+    /* 後始末で決める相手：塊か、SYMBOLS の添字 */
+    struct chunk *target;
+    uint64_t symbol;
+};
+
+struct section;
+
+struct chunk {
+    struct chunk *next;         /* 同じ section の次の塊、作った塊の次の塊 */
+    struct section *section;    /* 作った巻き戻しの塊は NULL */
+    struct chunk *records_of;   /* 作った巻き戻しの塊：記録の範囲の code の塊 */
+    int32_t seg;
+    int64_t start;              /* section の中の先頭の位置 */
+    int64_t end;                /* section の中の終わりの位置 */
+    struct bytes data;          /* 中身（位置は start から） */
+    VEC_OF(struct reloc) relocs;
+    struct names features;      /* 命令が要る機能の名前（nosisa の名前で、記憶は持たない） */
+
+    /* 頼まれた揃え：pending は sectalign の後、揃えた所より後ろにまだ何も書いていない物 */
+    uint64_t pending_align, need_align;
+    int64_t pending_point;
+    struct src_location pending_where, need_where;
+
+    /* 前向きの CFI（nos_cfi_entry） */
+    bool cfi;
+    uint64_t cfi_id;
+    struct src_location cfi_where;
+
+    /* 後始末で決める物 */
+    uint64_t align, bias;       /* 揃えと、先頭の前に置く byte の数（CFI の識別子） */
+    uint64_t table, entry_bytes;
+    uint64_t index;             /* CHUNKS の添字。ファイルに入れない塊は NOS_NO_INDEX */
+    uint64_t anchor;            /* 参照の相手の SYMBOLS の添字。まだ無ければ NOS_NO_INDEX */
+    uint64_t anchor_pos;
+    bool defines, referenced;
+    const char *assumed_by;     /* ASSUMED にした印の名前。無ければ NULL */
+    struct names allowed;       /* ASSUMED の塊の命令に許す機能（印の記憶を借りる） */
+    struct src_location allowed_where;
+};
+
+struct section {
+    struct section *next;
+    char *name;
+    uint64_t kind;              /* enum nos_chunk_kind */
+    uint64_t flags;             /* NOS_CHUNK_KEEP */
+    uint64_t align;             /* 2 の冪。align= と sectalign の最大 */
+    char *attached;             /* ATTACHED の名前 */
+    int32_t seg;                /* 先頭の塊の segment */
+    struct chunk *first, *last; /* この周の塊 */
+};
+
+static struct section *sections, **sections_tail = &sections;
+static struct hash_table section_index;
+static struct RAA *chunk_by_seg;        /* seg >> 1 → この周の struct chunk */
+
+static struct chunk *chunk_of(int32_t seg)
+{
+    return seg == NO_SEG || seg < 0 ? NULL : raa_read_ptr(chunk_by_seg, seg >> 1);
+}
+
+static uint64_t chunk_kind(const struct chunk *c)
+{
+    return c->section ? c->section->kind : NOS_CHUNK_UNWIND;
+}
+
+static const struct nos_chunk_rule *chunk_rule(const struct chunk *c)
+{
+    return nos_rule_chunk(chunk_kind(c));
+}
+
+static struct chunk *chunk_new(struct section *s, int32_t seg, int64_t start)
+{
+    struct chunk *c;
+
+    nasm_new(c);
+    c->section = s;
+    c->seg = seg;
+    c->start = c->end = start;
+    c->index = c->anchor = NOS_NO_INDEX;
+    if (s) {
+        if (s->last)
+            s->last->next = c;
+        else
+            s->first = c;
+        s->last = c;
+        chunk_by_seg = raa_write_ptr(chunk_by_seg, seg >> 1, c);
+    }
+    return c;
+}
+
+static void chunk_free(struct chunk *c)
+{
+    vec_free(&c->data);
+    vec_free(&c->relocs);
+    vec_free(&c->features);
+    vec_free(&c->allowed);
+    nasm_free(c);
+}
+
+/* 塊の種類の名前（読み手の決まりの表の名前を小文字にした物）で種類を引く。無ければ 0 */
+static uint64_t chunk_kind_named(const char *name, size_t len)
+{
+    const struct nos_chunk_rule *rule;
+    uint64_t kind;
+
+    for (kind = 1; (rule = nos_rule_chunk(kind)); kind++)
+        if (strlen(rule->name) == len && !nasm_strnicmp(rule->name, name, len))
+            return kind;
+    return 0;
+}
+
+/* 書かなければ名前の接頭辞で決める種類（5.6）。接頭辞の後ろは終わりか '.' */
+static const struct {
+    const char *prefix;
+    uint64_t kind;
+} section_prefixes[] = {
+    { ".text", NOS_CHUNK_CODE },
+    { ".rodata", NOS_CHUNK_CONSTANT },
+    { ".data", NOS_CHUNK_DATA },
+    { ".bss", NOS_CHUNK_ZERO },
+    { ".tdata", NOS_CHUNK_THREAD_DATA },
+    { ".tbss", NOS_CHUNK_THREAD_ZERO },
+    { ".unwind", NOS_CHUNK_UNWIND },
+};
+
+/* 使えない名前（5.6）。dot が真なら、接頭辞の後ろは終わりか '.'。偽なら、ただの接頭辞 */
+static const struct {
+    const char *prefix;
+    bool dot;
+} section_banned[] = {
+    { ".init_array", true },
+    { ".fini_array", true },
+    { ".eh_frame", true },
+    { ".debug_", false },
+    { "nos.", false },
+};
+
+static bool has_prefix(const char *name, const char *prefix, bool dot)
+{
+    size_t n = strlen(prefix);
+
+    return !strncmp(name, prefix, n) && (!dot || name[n] == '\0' || name[n] == '.');
+}
+
+/*
+ * 種類ごとの既定の揃え：命令はアーキテクチャーが決め、添付の byte の並びは 1、ほかは 64 bit の語。
+ * 揃えを要る所は、書く人が section の align= か align で頼む。
+ */
+static uint64_t default_align(uint64_t kind)
+{
+    switch (kind) {
+    case NOS_CHUNK_CODE:
+        return nosisa_code_align;
+    case NOS_CHUNK_ATTACHED:
+        return 1;
+    default:
+        return alignof(uint64_t);
+    }
+}
+
+static struct section *section_find(const char *name)
+{
+    void **found = hash_find(&section_index, name, NULL);
+
+    return found ? *found : NULL;
+}
+
+/* section 名前 [種類] [align=2 の冪] [keep]（5.6）。名前が使えなければ NULL */
+static struct section *section_declare(const char *value)
+{
+    struct section *s = NULL;
+    struct hash_insert hi;
+    const char *p = value, *word;
+    char *name, *attached = NULL;
+    uint64_t kind = 0, align = 0, flags = 0;
+    size_t len, i;
+
+    if (!next_word(&p, &word, &len)) {
+        nasm_nonfatal("section の名前が無い");
+        return NULL;
+    }
+    name = nasm_strndup(word, len);
+    for (i = 0; i < ARRAY_SIZE(section_banned); i++) {
+        if (has_prefix(name, section_banned[i].prefix, section_banned[i].dot)) {
+            nasm_nonfatal("section `%s' の名前は使えない（docs/nos.md の 5.6）", name);
+            goto fail;
+        }
     }
 
-    /* 2. 必要なチャンクアンカー（無名ローカルシンボル）を先に並べる */
-    for (struct nos_chunk_sec *s = nos_chunks; s; s = s->next) {
-        struct nos_symbol e;
-        uint64_t flags;
+    while (next_word(&p, &word, &len)) {
+        const char *eq = memchr(word, '=', len);
+        size_t key = eq ? (size_t)(eq - word) : len, value_len = eq ? len - key - 1 : 0;
+        uint64_t k;
 
-        if (!s->anchor_used)
-            continue;
-        s->anchor_index = symbol_count++;
-        flags = NOS_SYM_DEFINED | (nos_chunk_is_thread(s->kind) ? NOS_SYM_THREAD : 0);
-        nasm_zero(e);
-        e.name = htole64(0);
-        e.name_bytes = htole64(0);
-        e.shape = htole64(0);
-        e.shape_bytes = htole64(0);
-        e.scope = htole64(NOS_SCOPE_LOCAL);
-        e.flags = htole64(flags);
-        e.chunk = htole64(s->index);
-        e.offset = htole64(0);
-        e.size = htole64(0);
-        e.import_index = htole64(NOS_NO_INDEX);
-        saa_wbytes(symbols_buf, &e, sizeof e);
-    }
+        if (eq && key == 5 && !nasm_strnicmp(word, "align", 5)) {
+            char *number = nasm_strndup(eq + 1, value_len);
+            bool err;
+            int64_t v = readnum(number, &err);
 
-    /* 3. シンボルとインポート表を構築 */
-    for (struct nos_sym *y = nos_symbols; y; y = y->next) {
-        struct nos_symbol e;
-        uint64_t name_off = 0, name_bytes = 0;
+            if (err || v <= 0 || !is_power2((uint64_t)v))
+                nasm_nonfatal("section `%s' の align=%s は 2 の冪でない", name, number);
+            else if ((uint64_t)v > align)
+                align = v;
+            nasm_free(number);
+        } else if (!eq && len == 4 && !nasm_strnicmp(word, "keep", 4)) {
+            flags |= NOS_CHUNK_KEEP;
+        } else if ((k = chunk_kind_named(word, key))) {
+            if (kind && kind != k) {
+                nasm_nonfatal("section `%s' に種類が二つある", name);
+                goto fail;
+            }
+            kind = k;
+            if (nos_rule_chunk(k)->flags & NOS_CHUNK_RULE_NAMED) {
+                char *text = eq ? unquote(eq + 1, value_len) : NULL;
 
-        y->index = symbol_count++;
-        nos_strpool_add(&strpool, y->name, &name_off, &name_bytes);
-
-        if ((y->flags & NOS_SYM_IMPORT) && y->import_lib) {
-            uint64_t found = NOS_NO_INDEX;
-            const struct nos_import_entry *ie;
-            uint64_t idx = 0;
-
-            saa_rewind(import_list);
-            while ((ie = saa_rstruct(import_list))) {
-                if (!strcmp(ie->library, y->import_lib) && ie->flags == y->import_flags) {
-                    found = idx;
-                    break;
+                if (!text) {
+                    nasm_nonfatal("section `%s' の %.*s には、=\"添付の名前\"（空でない UTF-8）を書く", name,
+                                  (int)key, word);
+                    continue;
                 }
-                idx++;
+                nasm_free(attached);
+                attached = text;
+            } else if (eq) {
+                nasm_nonfatal("section `%s' の %.*s は値を持たない", name, (int)key, word);
             }
-            if (found == NOS_NO_INDEX) {
-                struct nos_import_entry *ne = saa_wstruct(import_list);
-                struct nos_obj_import oi;
-                ne->library = y->import_lib;
-                ne->flags = y->import_flags;
-                nos_strpool_add(&strpool, y->import_lib, &ne->lib_off, &ne->lib_bytes);
-                found = import_count++;
-                oi.library = htole64(ne->lib_off);
-                oi.library_bytes = htole64(ne->lib_bytes);
-                oi.flags = htole64(ne->flags);
-                saa_wbytes(imports_buf, &oi, sizeof oi);
-            }
-            y->import_index = found;
-        }
-
-        nasm_zero(e);
-        e.name = htole64(name_off);
-        e.name_bytes = htole64(name_bytes);
-        e.shape = htole64(0);
-        e.shape_bytes = htole64(0);
-        e.scope = htole64(y->scope);
-        e.flags = htole64(y->flags);
-        e.chunk = htole64(y->chunk ? y->chunk->index : NOS_NO_INDEX);
-        e.offset = htole64(y->chunk ? y->offset : 0);
-        e.size = htole64(y->size);
-        e.import_index = htole64(y->import_index);
-        saa_wbytes(symbols_buf, &e, sizeof e);
-    }
-
-    /* 4. リロケーション表をチャンク順に平坦化 */
-    for (struct nos_chunk_sec *s = nos_chunks; s; s = s->next) {
-        const struct nos_reloc_rec *r;
-
-        s->reloc_first = s->reloc_count ? reloc_count : 0;
-        reloc_count += s->reloc_count;
-        saa_rewind(s->relocs);
-        while ((r = saa_rstruct(s->relocs))) {
-            struct nos_relocation e;
-            uint64_t sym_idx;
-
-            if (r->no_symbol)
-                sym_idx = NOS_NO_INDEX;
-            else if (r->chunk)
-                sym_idx = r->chunk->anchor_index;
-            else
-                sym_idx = r->symbol->index;
-
-            e.offset = htole64(r->offset);
-            e.symbol = htole64(sym_idx);
-            e.kind = htole64(r->kind);
-            e.addend = htole64((uint64_t)r->addend);
-            saa_wbytes(relocs_buf, &e, sizeof e);
+        } else {
+            nasm_nonfatal("section `%s' の属性 `%.*s' を知らない（docs/nos.md の 5.6）", name, (int)len, word);
         }
     }
 
-    /* 5. ファイル内配置を決定（表は 8 byte 整列、ペイロードは min(max(align, 8), 4096) 整列） */
-    pos = sizeof(struct nos_object_head);
-
-    if (nos_chunk_count) {
-        pos = nos_align_to(pos, 8);
-        chunks_off = pos;
-        pos += nos_chunk_count * sizeof(struct nos_chunk);
-    } else {
-        chunks_off = 0;
+    s = section_find(name);
+    if (!kind)
+        kind = s ? s->kind : 0;
+    for (i = 0; !kind && i < ARRAY_SIZE(section_prefixes); i++)
+        if (has_prefix(name, section_prefixes[i].prefix, true))
+            kind = section_prefixes[i].kind;
+    if (!kind) {
+        nasm_nonfatal("section `%s' の種類が決まらない：名前の接頭辞か、種類を書く（docs/nos.md の 5.6）", name);
+        goto fail;
     }
-
-    if (symbol_count) {
-        pos = nos_align_to(pos, 8);
-        symbols_off = pos;
-        pos += symbol_count * sizeof(struct nos_symbol);
-    } else {
-        symbols_off = 0;
-    }
-
-    if (reloc_count) {
-        pos = nos_align_to(pos, 8);
-        relocs_off = pos;
-        pos += reloc_count * sizeof(struct nos_relocation);
-    } else {
-        relocs_off = 0;
-    }
-
-    if (import_count) {
-        pos = nos_align_to(pos, 8);
-        imports_off = pos;
-        pos += import_count * sizeof(struct nos_obj_import);
-    } else {
-        imports_off = 0;
-    }
-
-    if (strpool.buf->datalen) {
-        pos = nos_align_to(pos, 8);
-        strings_off = pos;
-        pos += strpool.buf->datalen;
-    } else {
-        strings_off = 0;
-    }
-
-    for (struct nos_chunk_sec *s = nos_chunks; s; s = s->next) {
-        if (nos_chunk_is_zero(s->kind) || s->bytes == 0) {
-            s->data_offset = 0;
-            continue;
+    if (!s) {
+        if ((nos_rule_chunk(kind)->flags & NOS_CHUNK_RULE_NAMED) && !attached) {
+            nasm_nonfatal("section `%s' の attached には、=\"添付の名前\" を書く", name);
+            goto fail;
         }
-        uint64_t file_align = s->align;
-        if (file_align < 8)
-            file_align = 8;
-        else if (file_align > NOS_PAGE_BYTES)
-            file_align = NOS_PAGE_BYTES;
-        pos = nos_align_to(pos, file_align);
-        s->data_offset = pos;
-        pos += s->bytes;
+        nasm_new(s);
+        s->name = name;
+        s->kind = kind;
+        s->align = default_align(kind);
+        s->attached = attached;
+        s->seg = seg_alloc();
+        *sections_tail = s;
+        sections_tail = &s->next;
+        hash_find(&section_index, s->name, &hi);
+        hash_add(&hi, s->name, s);
+    } else {
+        if (s->kind != kind)
+            nasm_nonfatal("section `%s' の種類が、前の宣言と違う", name);
+        if (attached && strcmp(attached, s->attached))
+            nasm_nonfatal("section `%s' の添付の名前が、前の宣言と違う", name);
+        nasm_free(attached);
+        nasm_free(name);
     }
-    file_end = nos_align_to(pos, 8);
+    if (align > s->align)
+        s->align = align;
+    s->flags |= flags;
+    return s;
 
-    /* 6. チャンク記述子を構築 */
-    for (struct nos_chunk_sec *s = nos_chunks; s; s = s->next) {
-        struct nos_chunk c;
-        c.kind = htole64(s->kind);
-        c.flags = htole64(s->flags);
-        c.unit = htole64(0);
-        c.align = htole64(s->align);
-        c.data_offset = htole64(s->data_offset);
-        c.bytes = htole64(s->bytes);
-        c.reloc_first = htole64(s->reloc_first);
-        c.reloc_count = htole64(s->reloc_count);
-        c.name = htole64(s->name_off);
-        c.name_bytes = htole64(s->name_bytes);
-        saa_wbytes(chunks_buf, &c, sizeof c);
-    }
-
-    /* 7. ヘッダー（184 byte、形式バージョン欄なし）と各表・ペイロードを書き出し */
-    nasm_zero(head);
-    head.magic = htole64(NOS_MAGIC_U64);
-    head.kind = htole64(NOS_KIND_OBJECT);
-    head.machine = htole64(NOS_MACHINE_X86_64);
-    head.head_bytes = htole64(sizeof(struct nos_object_head));
-    head.features = htole64(0);
-    head.feature_count = htole64(0);
-    head.unit_count = htole64(1);
-    head.strings = htole64(strings_off);
-    head.strings_bytes = htole64(strpool.buf->datalen);
-    head.shapes = htole64(0);
-    head.shapes_bytes = htole64(0);
-    head.chunks = htole64(chunks_off);
-    head.chunk_count = htole64(nos_chunk_count);
-    head.chunk_bytes = htole64(sizeof(struct nos_chunk));
-    head.symbols = htole64(symbols_off);
-    head.symbol_count = htole64(symbol_count);
-    head.symbol_bytes = htole64(sizeof(struct nos_symbol));
-    head.relocations = htole64(relocs_off);
-    head.relocation_count = htole64(reloc_count);
-    head.relocation_bytes = htole64(sizeof(struct nos_relocation));
-    head.imports = htole64(imports_off);
-    head.import_count = htole64(import_count);
-    head.import_bytes = htole64(sizeof(struct nos_obj_import));
-
-    nasm_write(&head, sizeof head, ofile);
-    pos = sizeof head;
-
-    if (nos_chunk_count) {
-        if (chunks_off > pos)
-            fwritezero((off_t)(chunks_off - pos), ofile);
-        saa_fpwrite(chunks_buf, ofile);
-        pos = chunks_off + nos_chunk_count * sizeof(struct nos_chunk);
-    }
-    if (symbol_count) {
-        if (symbols_off > pos)
-            fwritezero((off_t)(symbols_off - pos), ofile);
-        saa_fpwrite(symbols_buf, ofile);
-        pos = symbols_off + symbol_count * sizeof(struct nos_symbol);
-    }
-    if (reloc_count) {
-        if (relocs_off > pos)
-            fwritezero((off_t)(relocs_off - pos), ofile);
-        saa_fpwrite(relocs_buf, ofile);
-        pos = relocs_off + reloc_count * sizeof(struct nos_relocation);
-    }
-    if (import_count) {
-        if (imports_off > pos)
-            fwritezero((off_t)(imports_off - pos), ofile);
-        saa_fpwrite(imports_buf, ofile);
-        pos = imports_off + import_count * sizeof(struct nos_obj_import);
-    }
-    if (strpool.buf->datalen) {
-        if (strings_off > pos)
-            fwritezero((off_t)(strings_off - pos), ofile);
-        saa_fpwrite(strpool.buf, ofile);
-        pos = strings_off + strpool.buf->datalen;
-    }
-    for (struct nos_chunk_sec *s = nos_chunks; s; s = s->next) {
-        if (s->data_offset == 0 || s->bytes == 0)
-            continue;
-        if (s->data_offset > pos)
-            fwritezero((off_t)(s->data_offset - pos), ofile);
-        saa_fpwrite(s->data, ofile);
-        pos = s->data_offset + s->bytes;
-    }
-    if (file_end > pos)
-        fwritezero((off_t)(file_end - pos), ofile);
-
-    nos_strpool_free(&strpool);
-    saa_free(chunks_buf);
-    saa_free(symbols_buf);
-    saa_free(relocs_buf);
-    saa_free(imports_buf);
-    saa_free(import_list);
+fail:
+    nasm_free(attached);
+    nasm_free(name);
+    return NULL;
 }
 
-static void nos_free(void)
+/* ---- wrt と特別な名前（5.4、5.6） ---- */
+
+enum wrt {
+    WRT_NONE,
+    WRT_IMAGE,
+    WRT_THREAD,
+    WRT_THREAD_DIRECT,
+    WRT_WORD,
+    WRT_COUNT
+};
+
+static const char *const wrt_names[WRT_COUNT] = {
+    [WRT_IMAGE] = "..image",
+    [WRT_THREAD] = "..thread",
+    [WRT_THREAD_DIRECT] = "..thread_direct",
+    [WRT_WORD] = "..word",
+};
+
+static int32_t wrt_seg[WRT_COUNT];
+static int32_t thread_index_seg;        /* ..thread_index（THREAD_INDEX_RELATIVE32 の相手） */
+
+/* 書き方から書き換えの種類へ（5.6 の表）。幅は読み手の決まりの表の幅 */
+static const struct {
+    enum out_type type;
+    enum wrt wrt;
+    bool thread_index;
+    uint64_t kind;
+} reloc_forms[] = {
+    { OUT_ADDRESS, WRT_NONE, false, NOS_RELOC_ABSOLUTE64 },
+    { OUT_ADDRESS, WRT_IMAGE, false, NOS_RELOC_IMAGE64 },
+    { OUT_ADDRESS, WRT_THREAD, false, NOS_RELOC_THREAD32 },
+    { OUT_ADDRESS, WRT_THREAD, false, NOS_RELOC_THREAD64 },
+    { OUT_ADDRESS, WRT_THREAD_DIRECT, false, NOS_RELOC_THREAD_DIRECT32 },
+    { OUT_RELADDR, WRT_NONE, false, NOS_RELOC_RELATIVE32 },
+    { OUT_RELADDR, WRT_NONE, false, NOS_RELOC_RELATIVE64 },
+    { OUT_RELADDR, WRT_WORD, false, NOS_RELOC_WORD_RELATIVE32 },
+    { OUT_RELADDR, WRT_NONE, true, NOS_RELOC_THREAD_INDEX_RELATIVE32 },
+};
+
+/* 相手がスレッドごとのデータの名前である種類 */
+static bool reloc_wants_thread(uint64_t kind)
 {
-    while (nos_chunks) {
-        struct nos_chunk_sec *s = nos_chunks;
+    size_t i;
 
-        nos_chunks = s->next;
-        nasm_free(s->sec_name);
-        nasm_free(s->attached_name);
-        if (s->data)
-            saa_free(s->data);
-        saa_free(s->relocs);
-        nasm_free(s);
-    }
-    while (nos_symbols) {
-        struct nos_sym *y = nos_symbols;
-
-        nos_symbols = y->next;
-        nasm_free(y->import_lib);
-        nasm_free(y->size_text);
-        nasm_free(y);
-    }
-    hash_free(&nos_chunk_names);
-    raa_free(nos_chunk_segments);
-    raa_free(nos_undefined_segments);
+    for (i = 0; i < ARRAY_SIZE(reloc_forms); i++)
+        if (reloc_forms[i].kind == kind)
+            return reloc_forms[i].wrt == WRT_THREAD || reloc_forms[i].wrt == WRT_THREAD_DIRECT;
+    return false;
 }
 
-static void nos_cleanup(void)
+static enum wrt wrt_of(int32_t twrt)
 {
-    nos_symbols_finish();
-    nos_chunks_check();
-    nos_write();
-    nos_free();
+    int w;
+
+    if (twrt == NO_SEG)
+        return WRT_NONE;
+    for (w = WRT_NONE + 1; w < WRT_COUNT; w++)
+        if (wrt_seg[w] == twrt)
+            return w;
+    return WRT_COUNT;
+}
+
+/* ---- 最後の周で集める印 ---- */
+
+struct mark {
+    char *name;                 /* ソースに書いた名前 */
+    struct src_location where;
+};
+
+/* nos_assumes と nos_path：塊を ASSUMED にし、命令の機能を features に限る */
+struct assume {
+    const char *directive;
+    struct mark target;
+    struct mark base;           /* nos_path の基の名前（nos_assumes は name が NULL） */
+    struct names features;      /* 記憶は自分の物 */
+    struct names cpus;          /* 記憶は自分の物 */
+};
+
+struct table_mark {
+    struct mark target;
+    uint64_t table;
+};
+
+struct unwind_record {
+    int32_t segment;
+    int64_t start, length;
+    int32_t scope_segment;      /* スコープが無ければ NO_SEG */
+    int64_t scope_offset;
+    uint64_t frame;
+    uint64_t *saved;            /* nosisa_saved_count 個 */
+    struct src_location where;
+};
+
+static VEC_OF(struct assume) assumes;
+static VEC_OF(struct table_mark) table_marks;
+static VEC_OF(struct unwind_record) unwind_records;
+static bool branch_targets;
+
+static void marks_free(void)
+{
+    size_t i;
+
+    for (i = 0; i < assumes.count; i++) {
+        nasm_free(assumes.at[i].target.name);
+        nasm_free(assumes.at[i].base.name);
+        names_free_owned(&assumes.at[i].features);
+        names_free_owned(&assumes.at[i].cpus);
+    }
+    vec_free(&assumes);
+    for (i = 0; i < table_marks.count; i++)
+        nasm_free(table_marks.at[i].target.name);
+    vec_free(&table_marks);
+    for (i = 0; i < unwind_records.count; i++)
+        nasm_free(unwind_records.at[i].saved);
+    vec_free(&unwind_records);
+    branch_targets = false;
+}
+
+/* ---- 出力形式の口 ---- */
+
+static void pre_define(const char *name, uint64_t value)
+{
+    char *define = nasm_asprintf("%s=%"PRIu64, name, value);
+
+    pp_pre_define(define);
+    nasm_free(define);
 }
 
 static void nos_init(void)
 {
-    nos_chunks = NULL;
-    nos_chunks_tail = &nos_chunks;
-    nos_chunk_count = 0;
-    nasm_zero(nos_chunk_names);
-    nos_chunk_segments = raa_init();
-    nos_default_segment = seg_alloc();
+    const struct nos_clause_rule *clause;
+    uint64_t kind;
+    int w;
 
-    nos_symbols = NULL;
-    nos_symbols_tail = &nos_symbols;
-    nos_undefined_segments = raa_init();
+    for (w = WRT_NONE + 1; w < WRT_COUNT; w++) {
+        wrt_seg[w] = seg_alloc() + 1;
+        backend_label(wrt_names[w], wrt_seg[w], 0);
+    }
+    thread_index_seg = seg_alloc();
+    backend_label("..thread_index", thread_index_seg, 0);
 
-    nos_image_seg = seg_alloc() + 1;
-    backend_label("..image", nos_image_seg, 0);
-    nos_thread_seg = seg_alloc() + 1;
-    backend_label("..thread", nos_thread_seg, 0);
-    nos_import_seg = seg_alloc() + 1;
-    backend_label("..import", nos_import_seg, 0);
-    nos_thread_index_seg = seg_alloc() + 1;
-    backend_label("..thread_index", nos_thread_index_seg, 0);
-    nos_thread_direct_seg = seg_alloc() + 1;
-    backend_label("..thread_direct", nos_thread_direct_seg, 0);
+    /* outnos.mac の巻き戻しの表のマクロが使う、common/nos.h の大きさと値。節の種類は読み手の決まりの表の名前の小文字 */
+    pre_define("__?nos_unwind_scope_bytes?__", sizeof(struct nos_unwind_scope));
+    pre_define("__?nos_unwind_site_bytes?__", sizeof(struct nos_unwind_site));
+    pre_define("__?nos_unwind_clause_bytes?__", sizeof(struct nos_unwind_clause));
+    pre_define("__?nos_scope_stop?__", NOS_UNWIND_SCOPE_STOP);
+    for (kind = 0; (clause = nos_rule_clause(kind)); kind++) {
+        char *name = nasm_asprintf("__?nos_clause_%s?__", clause->name);
+        char *p;
+
+        for (p = name; *p; p++)
+            *p = nasm_tolower(*p);
+        pre_define(name, kind);
+        nasm_free(name);
+    }
 }
 
-extern macros_t nos_stdmac[];
+static void nos_reset(void)
+{
+    struct section *s;
+
+    for (s = sections; s; s = s->next) {
+        struct chunk *c, *next;
+
+        for (c = s->first; c; c = next) {
+            next = c->next;
+            chunk_free(c);
+        }
+        s->first = s->last = NULL;
+    }
+    raa_free(chunk_by_seg);
+    chunk_by_seg = NULL;
+    marks_free();
+}
+
+static int32_t nos_section(char *name, int *bits)
+{
+    struct section *s;
+
+    *bits = 64;
+    s = section_declare(name ? name : ".text");
+    if (!s)
+        return NO_SEG;
+    if (!s->first)
+        chunk_new(s, s->seg, 0);
+    return s->last->seg;
+}
+
+/* global のラベルで塊を分ける（塊に何も書いていない所では分けない） */
+static int32_t nos_herelabel(const char *name, enum label_type type, int32_t seg, int32_t *subsection,
+                             bool *copyoffset)
+{
+    struct chunk *c = chunk_of(seg);
+
+    (void)name;
+    if (type != LBL_GLOBAL || !c || c->section->last != c || location.offset == c->start)
+        return seg;
+    if (*subsection == NO_SEG)
+        *subsection = seg_alloc();
+    *copyoffset = true;
+    return chunk_new(c->section, *subsection, location.offset)->seg;
+}
+
+static void nos_sectalign(int32_t seg, unsigned int value)
+{
+    struct chunk *c = chunk_of(seg);
+
+    if (!c)
+        return;
+    if (value > c->section->align)
+        c->section->align = value;
+    if (value > c->pending_align) {
+        c->pending_align = value;
+        c->pending_where = src_where();
+    }
+    c->pending_point = align_up(location.offset, c->pending_align);
+}
+
+static int32_t nos_segbase(int32_t segment)
+{
+    (void)segment;
+    return NO_SEG;              /* .NOBJ に segment は無い */
+}
+
+static void add_feature(void *ctx, const char *feature)
+{
+    names_add(ctx, feature);
+}
+
+/* 書き換えの項を一つ足す */
+static void add_reloc(struct chunk *c, const struct out_data *data)
+{
+    const struct nos_chunk_rule *rule = chunk_rule(c);
+    enum wrt wrt = wrt_of(data->twrt);
+    bool thread_index = data->tsegment == thread_index_seg;
+    struct reloc *r;
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(reloc_forms); i++) {
+        if (reloc_forms[i].type == data->type && reloc_forms[i].wrt == wrt &&
+            reloc_forms[i].thread_index == thread_index && nos_rule_reloc(reloc_forms[i].kind)->bytes == data->size)
+            break;
+    }
+    if (i == ARRAY_SIZE(reloc_forms)) {
+        nasm_nonfatal("この %"PRIu64" byte の%s番地は、.NOBJ の書き換えの項にできない（docs/nos.md の 5.6）",
+                      data->size, data->type == OUT_RELADDR ? "相対の" : "");
+        return;
+    }
+    if (!(rule->flags & NOS_CHUNK_RULE_CONTENT)) {
+        nasm_nonfatal("中身を持たない section `%s' に番地は書けない", c->section->name);
+        return;
+    }
+    if (reloc_forms[i].kind == NOS_RELOC_ABSOLUTE64 && (rule->flags & NOS_CHUNK_RULE_CODE)) {
+        nasm_nonfatal("code の塊に dq の番地（ABSOLUTE64）は書けない（docs/nos.md の 5.6）");
+        return;
+    }
+
+    r = vec_push(&c->relocs);
+    memset(r, 0, sizeof *r);
+    r->kind = reloc_forms[i].kind;
+    r->place = data->loc.offset;
+    r->tsegment = thread_index ? NO_SEG : data->tsegment;
+    r->toffset = data->toffset;
+    r->extra = data->type == OUT_RELADDR ? data->loc.offset - data->relbase : 0;
+    r->word = wrt == WRT_WORD;
+    r->where = src_where();
+    r->symbol = NOS_NO_INDEX;
+}
+
+static void nos_output(const struct out_data *data)
+{
+    struct chunk *c = chunk_of(data->loc.segment);
+    const struct nos_chunk_rule *rule;
+    int64_t at;
+
+    if (!c)
+        panic();
+    rule = chunk_rule(c);
+    at = data->loc.offset - c->start;
+
+    /* 命令の最後の一片で、命令が要る機能を引く（EVEX の前置はもう書き終えている） */
+    if (data->itemp && data->ins && data->insoffs + (int64_t)data->size == data->inslen) {
+        struct names scratch = { NULL, 0, 0 };
+        const char *reason;
+
+        reason = nosisa_features(data->itemp, data->ins, add_feature,
+                                 (rule->flags & NOS_CHUNK_RULE_CODE) ? &c->features : &scratch);
+        vec_free(&scratch);
+        if (reason)
+            nasm_nonfatal("%s（docs/nos.md の 5.6）", reason);
+    }
+
+    if (c->pending_align && data->loc.offset >= c->pending_point) {
+        if (c->pending_align > c->need_align) {
+            c->need_align = c->pending_align;
+            c->need_where = c->pending_where;
+        }
+        c->pending_align = 0;
+    }
+
+    switch (data->type) {
+    case OUT_RESERVE:
+        if (rule->flags & NOS_CHUNK_RULE_CONTENT) {
+            nasm_warn(WARN_ZEROING, "中身を持つ section `%s' の予約は 0 になる", c->section->name);
+            bytes_write(&c->data, at, NULL, data->size);
+        }
+        break;
+    case OUT_ZERODATA:
+        if (rule->flags & NOS_CHUNK_RULE_CONTENT)
+            bytes_write(&c->data, at, NULL, data->size);
+        break;
+    case OUT_RAWDATA:
+        if (!(rule->flags & NOS_CHUNK_RULE_CONTENT)) {
+            nasm_nonfatal("中身を持たない section `%s' には予約（resb など）だけを書ける", c->section->name);
+            break;
+        }
+        bytes_write(&c->data, at, data->data, data->size);
+        break;
+    case OUT_ADDRESS:
+    case OUT_RELADDR:
+        add_reloc(c, data);
+        if (rule->flags & NOS_CHUNK_RULE_CONTENT)
+            bytes_write(&c->data, at, NULL, data->size);
+        break;
+    default:
+        nasm_nonfatal(".NOBJ に segment の参照は無い");
+        break;
+    }
+    if (data->loc.offset + (int64_t)data->size > c->end)
+        c->end = data->loc.offset + data->size;
+}
+
+/* ---- 指示（5.6） ---- */
+
+/* value を、引用と括弧の外の ',' で区切る。前後の空白を除いた引数の並びを返す（記憶は value の中） */
+static size_t split_args(char *value, char **args, size_t max)
+{
+    size_t n = 0;
+    int depth = 0;
+    char *p, *start = value;
+
+    if (!*nasm_skip_spaces(value))
+        return 0;
+    for (p = value;; p++) {
+        if (nasm_isquote(*p)) {
+            char *close = nasm_skip_string(p);
+
+            if (!*close)
+                p = close;
+            else {
+                p = close;
+                continue;
+            }
+        }
+        if (*p == '(' || *p == '[')
+            depth++;
+        else if ((*p == ')' || *p == ']') && depth)
+            depth--;
+        if (*p == '\0' || (*p == ',' && !depth)) {
+            bool last = *p == '\0';
+            char *end = p;
+
+            while (end > start && nasm_isspace(end[-1]))
+                end--;
+            *end = '\0';
+            if (n < max)
+                args[n] = nasm_skip_spaces(start);
+            n++;
+            if (last)
+                break;
+            start = p + 1;
+        }
+    }
+    return n;
+}
+
+/* 名前：識別子か $"…"（5.6）。nasm_strdup した名前を返す。合わなければ NULL */
+static char *parse_name(const char *arg, const char *directive)
+{
+    const char *p;
+    char *name;
+
+    if (arg[0] == '$' && nasm_isquote(arg[1])) {
+        name = unquote(arg + 1, strlen(arg + 1));
+        if (!name)
+            nasm_nonfatal("%s：名前 `%s' が、空でない UTF-8 の閉じた文字列でない", directive, arg);
+    } else {
+        if (arg[0] == '$')
+            arg++;
+        if (!nasm_isidstart(*arg)) {
+            nasm_nonfatal("%s：名前が要る", directive);
+            return NULL;
+        }
+        for (p = arg + 1; *p; p++) {
+            if (!nasm_isidchar(*p)) {
+                nasm_nonfatal("%s：名前 `%s' の後ろに余分な物がある", directive, arg);
+                return NULL;
+            }
+        }
+        name = nasm_strdup(arg);
+    }
+    if (name && *name == '.') {
+        nasm_nonfatal("%s：名前は `.' で始まらない名前である（docs/nos.md の 5.6）", directive);
+        nasm_free(name);
+        return NULL;
+    }
+    return name;
+}
+
+/* 引用した文字列一つ。nasm_strdup した中身を返す。合わなければ NULL */
+static char *parse_string(const char *arg, const char *directive)
+{
+    char *text = unquote(arg, strlen(arg));
+
+    if (!text)
+        nasm_nonfatal("%s：`%s' は、空でない UTF-8 の、引用した文字列一つでない", directive, arg);
+    return text;
+}
+
+/* 式を評価する。値を *value、segment を *segment（定数なら NO_SEG）に書く */
+static bool parse_expr(const char *arg, int64_t *value, int32_t *segment, const char *what)
+{
+    struct tokenval tokval;
+    char *text = nasm_strdup(arg);
+    bool ok = false;
+    expr *e;
+
+    stdscan_reset(text);
+    tokval.t_type = TOKEN_INVALID;
+    e = evaluate(stdscan, NULL, &tokval, NULL, true, NULL);
+    if (!e) {
+        /* evaluate が誤りを出した */
+    } else if (tokval.t_type != TOKEN_EOS) {
+        nasm_nonfatal("%s：式 `%s' の後ろに余分な物がある", what, arg);
+    } else if (is_simple(e)) {
+        *value = reloc_value(e);
+        *segment = NO_SEG;
+        ok = true;
+    } else if (is_reloc(e) && reloc_wrt(e) == NO_SEG) {
+        *value = reloc_value(e);
+        *segment = reloc_seg(e);
+        ok = true;
+    } else {
+        nasm_nonfatal("%s：式 `%s' は、定数でも塊の中の位置でもない", what, arg);
+    }
+    nasm_free(text);
+    return ok;
+}
+
+/* 条件の文字列：`,` で区切った機能の名前（3.11）と、cpu: の型の名前。tune: は無視する（5.3） */
+static bool parse_condition(const char *text, struct names *features, struct names *cpus, const char *directive)
+{
+    const char *p = text;
+
+    for (;;) {
+        const char *comma = strchr(p, ','), *end = comma ? comma : p + strlen(p), *q;
+        size_t n;
+
+        while (p < end && nasm_isspace(*p))
+            p++;
+        for (q = end; q > p && nasm_isspace(q[-1]); q--)
+            ;
+        n = q - p;
+        if (cpus && n > 4 && !memcmp(p, "cpu:", 4)) {
+            if (!nos_machine_name_valid((const uint8_t *)p + 4, n - 4)) {
+                nasm_nonfatal("%s：CPU の型の名前 `%.*s' が名前の決まりに合わない（docs/nos.md の 3.11）",
+                              directive, (int)(n - 4), p + 4);
+                return false;
+            }
+            names_add(cpus, nasm_strndup(p + 4, n - 4));
+        } else if (cpus && n > 5 && !memcmp(p, "tune:", 5)) {
+            /* 調律はコンパイラーの物で、ファイルに入らない */
+        } else if (!nos_machine_name_valid((const uint8_t *)p, n)) {
+            nasm_nonfatal("%s：機能の名前 `%.*s' が名前の決まりに合わない（docs/nos.md の 3.11）", directive, (int)n, p);
+            return false;
+        } else {
+            char *name = nasm_strndup(p, n);
+
+            if (!names_add(features, name))
+                nasm_free(name);
+        }
+        if (!comma)
+            return true;
+        p = comma + 1;
+    }
+}
+
+static void assume_free(struct assume *a)
+{
+    nasm_free(a->target.name);
+    nasm_free(a->base.name);
+    names_free_owned(&a->features);
+    names_free_owned(&a->cpus);
+}
+
+/* nos_assumes 名前, "機能,…" */
+static enum directive_result dir_assumes(char *value)
+{
+    static const char directive[] = "nos_assumes";
+    struct assume a = { .directive = directive };
+    char *args[2], *text = NULL;
+
+    if (split_args(value, args, 2) != 2) {
+        nasm_nonfatal("%s：名前と、引用した機能の並びを書く", directive);
+        return DIRR_ERROR;
+    }
+    a.target.where = src_where();
+    if (!(a.target.name = parse_name(args[0], directive)) || !(text = parse_string(args[1], directive)) ||
+        !parse_condition(text, &a.features, NULL, directive)) {
+        nasm_free(text);
+        assume_free(&a);
+        return DIRR_ERROR;
+    }
+    nasm_free(text);
+    *vec_push(&assumes) = a;
+    return DIRR_OK;
+}
+
+/* nos_path 基の名前, 道の名前, "条件" */
+static enum directive_result dir_path(char *value)
+{
+    static const char directive[] = "nos_path";
+    struct assume a = { .directive = directive };
+    char *args[3], *text = NULL;
+
+    if (split_args(value, args, 3) != 3) {
+        nasm_nonfatal("%s：基の名前、道の名前、引用した条件を書く", directive);
+        return DIRR_ERROR;
+    }
+    a.target.where = a.base.where = src_where();
+    if (!(a.base.name = parse_name(args[0], directive)) || !(a.target.name = parse_name(args[1], directive)) ||
+        !(text = parse_string(args[2], directive)) || !parse_condition(text, &a.features, &a.cpus, directive)) {
+        nasm_free(text);
+        assume_free(&a);
+        return DIRR_ERROR;
+    }
+    nasm_free(text);
+    *vec_push(&assumes) = a;
+    return DIRR_OK;
+}
+
+/* nos_table 名前, "表の名前"。表の名前は、表の種類の名前を小文字にした物（5.3） */
+static enum directive_result dir_table(char *value)
+{
+    static const char directive[] = "nos_table";
+    const struct nos_table_rule *rules;
+    struct table_mark t = { 0 };
+    char *args[2], *text;
+    uint64_t count, i;
+
+    if (split_args(value, args, 2) != 2) {
+        nasm_nonfatal("%s：名前と、引用した表の名前を書く", directive);
+        return DIRR_ERROR;
+    }
+    t.target.where = src_where();
+    if (!(text = parse_string(args[1], directive)))
+        return DIRR_ERROR;
+    rules = nos_table_rules(&count);
+    for (i = 0; i < count; i++)
+        if ((rules[i].flags & NOS_TABLE_RULE_CHUNK) && !nasm_stricmp(rules[i].name, text))
+            t.table = rules[i].kind;
+    if (!t.table)
+        nasm_nonfatal("%s：表 `%s' は、表の塊の中身にできる表でない（docs/nos.md の 5.1）", directive, text);
+    nasm_free(text);
+    if (!t.table || !(t.target.name = parse_name(args[0], directive)))
+        return DIRR_ERROR;
+    *vec_push(&table_marks) = t;
+    return DIRR_OK;
+}
+
+static enum directive_result dir_branch_targets(char *value)
+{
+    if (*nasm_skip_spaces(value)) {
+        nasm_nonfatal("nos_branch_targets は引数を持たない");
+        return DIRR_ERROR;
+    }
+    branch_targets = true;
+    return DIRR_OK;
+}
+
+/* nos_cfi_entry "型"：今の塊の先頭に識別子を置く。global のラベルの直後に書く（5.6） */
+static enum directive_result dir_cfi_entry(char *value)
+{
+    static const char directive[] = "nos_cfi_entry";
+    struct chunk *c = chunk_of(location.segment);
+    char *args[1], *text;
+
+    if (split_args(value, args, 1) != 1 || !(text = parse_string(args[0], directive)))
+        return DIRR_ERROR;
+    if (!c || location.offset != c->start || c->cfi) {
+        nasm_nonfatal("%s は、塊を始める global のラベルの直後に、塊に一度だけ書く（docs/nos.md の 5.6）", directive);
+        nasm_free(text);
+        return DIRR_ERROR;
+    }
+    c->cfi = true;
+    c->cfi_id = nos_cfi_id(text, strlen(text));
+    c->cfi_where = src_where();
+    nasm_free(text);
+    return DIRR_OK;
+}
+
+/* nos_unwind 先頭, 終わり, 基準, オフセット, スコープ [, レジスター, n]… */
+static enum directive_result dir_unwind(char *value)
+{
+    static const char directive[] = "nos_unwind";
+    const size_t max = 5 + 2 * nosisa_saved_count;
+    struct unwind_record u = { 0 };
+    enum directive_result result = DIRR_ERROR;
+    char **args = nasm_malloc(max * sizeof *args);
+    int64_t end, offset;
+    int32_t end_segment, segment;
+    size_t n, i, k;
+
+    n = split_args(value, args, max);
+    if (n < 5 || n > max || (n - 5) % 2) {
+        nasm_nonfatal("%s：先頭、終わり、基準、オフセット、スコープの後に、レジスターと n の組を書く", directive);
+        goto done;
+    }
+    u.where = src_where();
+    u.saved = nasm_zalloc(nosisa_saved_count * sizeof *u.saved);
+
+    if (!parse_expr(args[0], &u.start, &u.segment, directive) || !parse_expr(args[1], &end, &end_segment, directive))
+        goto done;
+    if (u.segment == NO_SEG || end_segment != u.segment || !chunk_of(u.segment) || end <= u.start) {
+        nasm_nonfatal("%s：先頭と終わりは、同じ塊の中の位置で、終わりは先頭より後ろである", directive);
+        goto done;
+    }
+    u.length = end - u.start;
+
+    for (k = 0; k < nosisa_base_count; k++)
+        if (!nasm_stricmp(args[2], nosisa_bases[k].name))
+            break;
+    if (k == nosisa_base_count) {
+        nasm_nonfatal("%s：基準 `%s' は、フレームの基準のレジスターでない", directive, args[2]);
+        goto done;
+    }
+    if (!parse_expr(args[3], &offset, &segment, directive))
+        goto done;
+    if (segment != NO_SEG || offset < 0 || ((uint64_t)offset & ~NOS_UNWIND_FRAME_OFFSET)) {
+        nasm_nonfatal("%s：オフセットは、0 以上の 8 の倍数の定数である", directive);
+        goto done;
+    }
+    u.frame = nosisa_bases[k].frame | (uint64_t)offset;
+
+    if (!parse_expr(args[4], &u.scope_offset, &u.scope_segment, directive))
+        goto done;
+    if (u.scope_segment == NO_SEG && u.scope_offset) {
+        nasm_nonfatal("%s：スコープは、0 か、スコープの記録のラベルである", directive);
+        goto done;
+    }
+
+    for (i = 5; i < n; i += 2) {
+        int64_t slot;
+
+        for (k = 0; k < nosisa_saved_count; k++)
+            if (!nasm_stricmp(args[i], nosisa_saved[k]))
+                break;
+        if (k == nosisa_saved_count) {
+            nasm_nonfatal("%s：`%s' は、巻き戻しの記録が保つレジスターでない", directive, args[i]);
+            goto done;
+        }
+        if (u.saved[k]) {
+            nasm_nonfatal("%s：レジスター `%s' が二度ある", directive, args[i]);
+            goto done;
+        }
+        if (!parse_expr(args[i + 1], &slot, &segment, directive))
+            goto done;
+        if (segment != NO_SEG || slot < 2) {
+            nasm_nonfatal("%s：`%s' の n は 2 以上の定数である（[F - 8] は戻りの番地）", directive, args[i]);
+            goto done;
+        }
+        u.saved[k] = slot;
+    }
+    *vec_push(&unwind_records) = u;
+    u.saved = NULL;
+    result = DIRR_OK;
+done:
+    nasm_free(u.saved);
+    nasm_free(args);
+    return result;
+}
+
+static const struct {
+    enum directive directive;
+    enum directive_result (*handle)(char *value);
+} directives[] = {
+    { D_NOS_ASSUMES, dir_assumes },
+    { D_NOS_PATH, dir_path },
+    { D_NOS_TABLE, dir_table },
+    { D_NOS_BRANCH_TARGETS, dir_branch_targets },
+    { D_NOS_CFI_ENTRY, dir_cfi_entry },
+    { D_NOS_UNWIND, dir_unwind },
+};
+
+/* 印はラベルを引くので、最後の周で読む */
+static enum directive_result nos_directive(enum directive directive, char *value)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(directives); i++) {
+        if (directives[i].directive != directive)
+            continue;
+        if (!value || !pass_final())
+            return DIRR_OK;
+        return directives[i].handle(value);
+    }
+    return DIRR_UNKNOWN;
+}
+
+/* ---- 後始末：名前 ---- */
+
+struct strings {
+    struct bytes bytes;
+    struct hash_table index;
+};
+
+static uint64_t string_add(struct strings *s, const void *text, size_t n)
+{
+    struct hash_insert hi;
+    void **found = hash_findb(&s->index, text, n, &hi);
+    uint64_t *offset;
+    void *key;
+
+    if (found)
+        return *(uint64_t *)*found;
+    offset = nasm_malloc(sizeof *offset);
+    *offset = s->bytes.count;
+    bytes_write(&s->bytes, s->bytes.count, text, n);
+    key = nasm_malloc(n ? n : 1);
+    memcpy(key, text, n);
+    hash_add(&hi, key, offset);
+    return *offset;
+}
+
+/* 機能の名前の集合を、byte の昇順に並べた NAMES の範囲にする（3.11）。同じ集合は同じ範囲を使う */
+struct feature_ranges {
+    struct strings *strings;
+    VEC_OF(struct nos_name) names;
+    struct hash_table index;
+};
+
+static int compare_names(const void *a, const void *b)
+{
+    const char *x = *(const char *const *)a, *y = *(const char *const *)b;
+    size_t nx = strlen(x), ny = strlen(y);
+    int c = memcmp(x, y, nx < ny ? nx : ny);
+
+    return c ? c : (nx > ny) - (nx < ny);
+}
+
+static void feature_range(struct feature_ranges *r, struct names *set, uint64_t *first, uint64_t *count)
+{
+    struct hash_insert hi;
+    struct bytes key = { NULL, 0, 0 };
+    uint64_t *range;
+    void **found;
+    size_t i;
+
+    *first = *count = 0;
+    if (!set->count)
+        return;
+    qsort(set->at, set->count, sizeof *set->at, compare_names);
+    for (i = 0; i < set->count; i++)
+        bytes_write(&key, key.count, set->at[i], strlen(set->at[i]) + 1);
+    found = hash_findb(&r->index, key.at, key.count, &hi);
+    if (found) {
+        range = *found;
+        vec_free(&key);
+    } else {
+        range = nasm_malloc(2 * sizeof *range);
+        range[0] = r->names.count;
+        range[1] = set->count;
+        for (i = 0; i < set->count; i++) {
+            struct nos_name *n = vec_push(&r->names);
+
+            n->name_bytes = strlen(set->at[i]);
+            n->name = string_add(r->strings, set->at[i], n->name_bytes);
+        }
+        hash_add(&hi, key.at, range);
+    }
+    *first = range[0];
+    *count = range[1];
+}
+
+struct sym {
+    const char *label;          /* ソースの名前（作った名前は NULL） */
+    const char *name;           /* ファイルに書く名前 */
+    char *owned;                /* name が自分の物なら、その記憶 */
+    struct chunk *chunk;        /* 定義の塊。無ければ NULL */
+    int32_t segment;
+    int64_t offset;             /* 定義なら section の中の位置、外部なら 0 */
+    uint64_t scope, flags, size;
+    char *library;              /* インポートと転送の先 */
+    bool optional;
+    bool path_base;
+};
+
+struct build {
+    struct strings strings;
+    struct feature_ranges features;
+    VEC_OF(struct sym) syms;
+    struct hash_table by_label; /* ソースの名前 → syms の添字 */
+    struct RAA *extern_by_seg;  /* 外部の名前の seg >> 1 → syms の添字 + 1 */
+    struct chunk *made;         /* 作った巻き戻しの塊の並び */
+    VEC_OF(struct chunk *) chunks;      /* ファイルに入れる塊（添字の順） */
+};
+
+static void index_label(struct build *b, const char *label, size_t index)
+{
+    struct hash_insert hi;
+    uint64_t *at;
+
+    if (hash_find(&b->by_label, label, &hi))
+        return;
+    at = nasm_malloc(sizeof *at);
+    *at = index;
+    hash_add(&hi, nasm_strdup(label), at);
+}
+
+static struct sym *sym_by_label(struct build *b, const char *label)
+{
+    void **found = hash_find(&b->by_label, label, NULL);
+
+    return found ? &b->syms.at[*(uint64_t *)*found] : NULL;
+}
+
+/* 名前の印（global、extern、static の : の後ろ。5.6） */
+struct attributes {
+    bool function, data, thread, export, gate, repeatable, optional;
+    char *import, *forward;
+    const char *size;           /* 大きさの式（special の中） */
+};
+
+enum {
+    ON_GLOBAL = 1 << 0,
+    ON_EXTERN = 1 << 1,
+    ON_STATIC = 1 << 2,
+    ON_ALL = ON_GLOBAL | ON_EXTERN | ON_STATIC
+};
+
+static const struct {
+    const char *name;
+    unsigned int on;            /* 書ける宣言 */
+    bool value;                 /* 名前=値 */
+    size_t field;               /* struct attributes の中の bool か char * */
+} attribute_rules[] = {
+    { "function", ON_ALL, false, offsetof(struct attributes, function) },
+    { "data", ON_ALL, false, offsetof(struct attributes, data) },
+    { "thread", ON_ALL, false, offsetof(struct attributes, thread) },
+    { "export", ON_GLOBAL, false, offsetof(struct attributes, export) },
+    { "gate", ON_GLOBAL, false, offsetof(struct attributes, gate) },
+    { "repeatable", ON_GLOBAL, false, offsetof(struct attributes, repeatable) },
+    { "optional", ON_EXTERN, false, offsetof(struct attributes, optional) },
+    { "import", ON_EXTERN, true, offsetof(struct attributes, import) },
+    { "forward", ON_GLOBAL, true, offsetof(struct attributes, forward) },
+};
+
+static unsigned int declared_on(enum label_type type)
+{
+    switch (type) {
+    case LBL_GLOBAL:
+        return ON_GLOBAL;
+    case LBL_STATIC:
+        return ON_STATIC;
+    default:
+        return ON_EXTERN;
+    }
+}
+
+static bool parse_attributes(const char *special, enum label_type type, const char *name, struct attributes *a)
+{
+    const char *p = special, *word;
+    bool ok = true;
+    size_t len, i;
+
+    memset(a, 0, sizeof *a);
+    while (p && next_word(&p, &word, &len)) {
+        const char *eq = memchr(word, '=', len);
+        size_t key = eq ? (size_t)(eq - word) : len;
+
+        for (i = 0; i < ARRAY_SIZE(attribute_rules); i++)
+            if (strlen(attribute_rules[i].name) == key && !memcmp(attribute_rules[i].name, word, key) &&
+                attribute_rules[i].value == !!eq)
+                break;
+        if (i == ARRAY_SIZE(attribute_rules)) {
+            /* 印でない最初の語から後ろは、大きさの式 */
+            a->size = word;
+            break;
+        }
+        if (!(attribute_rules[i].on & declared_on(type))) {
+            nasm_nonfatal("名前 `%s' の宣言に、印 `%s' は書けない（docs/nos.md の 5.6）", name, attribute_rules[i].name);
+            ok = false;
+        } else if (attribute_rules[i].value) {
+            char **field = (char **)((char *)a + attribute_rules[i].field);
+            char *value = nasm_isquote(eq[1]) ? unquote(eq + 1, len - key - 1) : nasm_strndup(eq + 1, len - key - 1);
+
+            if (!value || !nos_text_valid((const uint8_t *)value, strlen(value))) {
+                nasm_nonfatal("名前 `%s' の %s の値が、空でない UTF-8 でない", name, attribute_rules[i].name);
+                nasm_free(value);
+                ok = false;
+            } else {
+                nasm_free(*field);
+                *field = value;
+            }
+        } else {
+            *(bool *)((char *)a + attribute_rules[i].field) = true;
+        }
+    }
+    if (a->function && a->data) {
+        nasm_nonfatal("名前 `%s' に function と data が共にある", name);
+        ok = false;
+    }
+    if (a->gate && !a->export) {
+        nasm_nonfatal("名前 `%s' の gate は export と一緒に書く", name);
+        ok = false;
+    }
+    if (a->optional && !a->import) {
+        nasm_nonfatal("名前 `%s' の optional は import= と一緒に書く", name);
+        ok = false;
+    }
+    return ok;
+}
+
+static void attributes_free(struct attributes *a)
+{
+    nasm_free(a->import);
+    nasm_free(a->forward);
+}
+
+static void collect_label(const struct label_info *info, void *ctx)
+{
+    struct build *b = ctx;
+    struct attributes a;
+    struct sym s;
+
+    switch (info->type) {
+    case LBL_GLOBAL:
+    case LBL_STATIC:
+    case LBL_REQUIRED:
+        break;
+    case LBL_COMMON:
+        nasm_nonfatal("common の名前 `%s' は .NOBJ に無い（docs/nos.md の 5.2）", info->name);
+        return;
+    default:
+        return;                 /* ラベル、参照されない extern、NASM と出力形式の特別な名前 */
+    }
+    if (!strncmp(info->label, "..", 2))
+        return;
+    if (!nos_text_valid((const uint8_t *)info->name, strlen(info->name))) {
+        nasm_nonfatal("名前 `%s' が UTF-8 でない", info->name);
+        return;
+    }
+    if (!parse_attributes(info->special, info->type, info->name, &a))
+        goto done;
+
+    memset(&s, 0, sizeof s);
+    s.label = info->label;
+    s.name = info->name;
+    s.segment = info->segment;
+    s.flags = (a.function ? NOS_SYM_FUNCTION : 0) | (a.thread ? NOS_SYM_THREAD : 0);
+
+    if (info->type == LBL_REQUIRED || !info->defined) {
+        /* 外部の名前と転送 */
+        if (info->type == LBL_STATIC) {
+            nasm_nonfatal("static の名前 `%s' に定義が無い", info->name);
+            goto done;
+        }
+        if (info->type == LBL_GLOBAL && !a.forward) {
+            nasm_nonfatal("global の名前 `%s' に、定義も forward= も無い", info->name);
+            goto done;
+        }
+        if (a.size)
+            nasm_nonfatal("定義の無い名前 `%s' は大きさを持たない", info->name);
+        s.scope = NOS_SCOPE_IMAGE;
+        if (a.forward) {
+            s.flags |= NOS_SYM_EXPORT | NOS_SYM_IMPORT;
+            s.library = a.forward;
+            a.forward = NULL;
+        } else if (a.import) {
+            s.flags |= NOS_SYM_IMPORT;
+            s.library = a.import;
+            s.optional = a.optional;
+            a.import = NULL;
+        }
+        if (info->type == LBL_REQUIRED)
+            b->extern_by_seg = raa_write(b->extern_by_seg, info->segment >> 1, b->syms.count + 1);
+    } else {
+        /* このファイルの定義 */
+        const struct nos_chunk_rule *rule;
+
+        s.chunk = chunk_of(info->segment);
+        if (!s.chunk) {
+            nasm_nonfatal("名前 `%s' は塊の中の位置でない（名前は塊の中の位置に付ける：docs/nos.md の 5.2）", info->name);
+            goto done;
+        }
+        rule = chunk_rule(s.chunk);
+        if (a.thread && !(rule->flags & NOS_CHUNK_RULE_THREAD)) {
+            nasm_nonfatal("名前 `%s' の thread は、スレッドごとのデータの section の名前にだけ書ける", info->name);
+            goto done;
+        }
+        if (rule->flags & NOS_CHUNK_RULE_THREAD)
+            s.flags |= NOS_SYM_THREAD;
+        s.flags |= NOS_SYM_DEFINED | (a.export ? NOS_SYM_EXPORT : 0) | (a.gate ? NOS_SYM_GATE : 0) |
+                   (a.repeatable ? NOS_SYM_REPEATABLE : 0);
+        s.scope = info->type == LBL_GLOBAL ? NOS_SCOPE_IMAGE : NOS_SCOPE_LOCAL;
+        s.offset = info->offset;
+        s.chunk->defines = true;
+        if (a.size) {
+            int64_t size;
+            int32_t segment;
+
+            if (parse_expr(a.size, &size, &segment, info->name)) {
+                if (segment != NO_SEG || size < 0)
+                    nasm_nonfatal("名前 `%s' の大きさが、0 以上の定数でない", info->name);
+                else
+                    s.size = size;
+            }
+        }
+    }
+    index_label(b, info->label, b->syms.count);
+    *vec_push(&b->syms) = s;
+done:
+    attributes_free(&a);
+}
+
+/* ---- 後始末：塊 ---- */
+
+/* 塊の揃えと、CFI の識別子の分の前置き */
+static void place_chunks(void)
+{
+    struct section *s;
+    struct chunk *c;
+
+    for (s = sections; s; s = s->next) {
+        const struct nos_chunk_rule *rule = nos_rule_chunk(s->kind);
+
+        for (c = s->first; c; c = c->next) {
+            uint64_t low = c->start ? (uint64_t)c->start & -(uint64_t)c->start : s->align;
+
+            c->align = low < s->align ? low : s->align;
+            if (c->need_align > c->align)
+                error_at(c->need_where, "塊の中で align %"PRIu64" を頼んだが、塊の揃えは %"PRIu64" である"
+                         "（section の揃えを上げるか、塊の先頭を揃える：docs/nos.md の 5.6）", c->need_align, c->align);
+            if (rule->flags & NOS_CHUNK_RULE_RECORDS)
+                c->entry_bytes = sizeof(struct nos_obj_unwind) + nosisa_saved_count * sizeof(uint64_t);
+            if (c->cfi) {
+                if (!(rule->flags & NOS_CHUNK_RULE_CODE))
+                    error_at(c->cfi_where, "nos_cfi_entry は code の塊にだけ書ける");
+                c->bias = align_up(sizeof(uint64_t), c->align);
+            }
+        }
+    }
+}
+
+static uint64_t chunk_bytes(const struct chunk *c)
+{
+    return c->end - c->start + c->bias;
+}
+
+/* 名前の定義の、塊の中の位置 */
+static uint64_t sym_position(const struct sym *s)
+{
+    return s->offset - s->chunk->start + s->chunk->bias;
+}
+
+/* 印の相手：このファイルで定義した、`.' で始まらない名前 */
+static struct sym *mark_target(struct build *b, const struct mark *m, const char *directive)
+{
+    struct sym *s = sym_by_label(b, m->name);
+
+    if (!s || !s->chunk) {
+        error_at(m->where, "%s：`%s' はこのファイルで定義した名前でない", directive, m->name);
+        return NULL;
+    }
+    return s;
+}
+
+static void apply_marks(struct build *b)
+{
+    size_t i, k;
+
+    for (i = 0; i < table_marks.count; i++) {
+        const struct table_mark *t = &table_marks.at[i];
+        struct sym *s = mark_target(b, &t->target, "nos_table");
+
+        if (!s)
+            continue;
+        if (!(chunk_rule(s->chunk)->flags & NOS_CHUNK_RULE_TABLE)) {
+            error_at(t->target.where, "nos_table：`%s' の塊は表の塊になれない種類である（docs/nos.md の 5.1）",
+                     t->target.name);
+            continue;
+        }
+        s->chunk->table = t->table;
+        s->chunk->entry_bytes = nos_rule_table(t->table)->entry_bytes;
+    }
+
+    for (i = 0; i < assumes.count; i++) {
+        struct assume *a = &assumes.at[i];
+        struct sym *s = mark_target(b, &a->target, a->directive), *base;
+        struct chunk *c;
+
+        if (!s)
+            continue;
+        if (a->base.name) {
+            if (!(base = mark_target(b, &a->base, a->directive)))
+                continue;
+            if (!(chunk_rule(base->chunk)->flags & NOS_CHUNK_RULE_CODE)) {
+                error_at(a->base.where, "%s：`%s' は code の塊の名前でない", a->directive, a->base.name);
+                continue;
+            }
+            base->path_base = true;
+        }
+        c = s->chunk;
+        if (!(chunk_rule(c)->flags & NOS_CHUNK_RULE_CODE)) {
+            error_at(a->target.where, "%s：`%s' は code の塊の名前でない", a->directive, a->target.name);
+            continue;
+        }
+        if (c->assumed_by) {
+            error_at(a->target.where, "%s：`%s' の塊には、もう %s がある", a->directive, a->target.name, c->assumed_by);
+            continue;
+        }
+        c->assumed_by = a->directive;
+        c->allowed_where = a->target.where;
+        for (k = 0; k < a->features.count; k++)
+            names_add(&c->allowed, a->features.at[k]);
+    }
+}
+
+/* ASSUMED の塊の命令が要る機能は、許した機能の中にある（5.6） */
+static void check_assumed(const struct chunk *c)
+{
+    size_t i, k;
+
+    for (i = 0; i < c->features.count; i++) {
+        for (k = 0; k < c->allowed.count; k++)
+            if (!strcmp(c->features.at[i], c->allowed.at[k]))
+                break;
+        if (k == c->allowed.count)
+            error_at(c->allowed_where, "%s：塊の命令が機能 `%s' を要るが、条件に無い", c->assumed_by, c->features.at[i]);
+    }
+}
+
+/* 作った巻き戻しの塊：記録の範囲の code の塊ごとに一つ（リンカーは、残る code の塊の記録だけを残す） */
+static void make_unwind_chunks(struct build *b)
+{
+    const uint64_t record = sizeof(struct nos_obj_unwind) + nosisa_saved_count * sizeof(uint64_t);
+    struct chunk **tail = &b->made;
+    size_t i;
+
+    for (i = 0; i < unwind_records.count; i++) {
+        const struct unwind_record *u = &unwind_records.at[i];
+        struct chunk *code = chunk_of(u->segment), *c;
+        struct nos_obj_unwind head;
+        struct reloc *r;
+        uint64_t at;
+
+        if (!(chunk_rule(code)->flags & NOS_CHUNK_RULE_CODE)) {
+            error_at(u->where, "nos_unwind：範囲は code の塊の中にある");
+            continue;
+        }
+        for (c = b->made; c && c->records_of != code; c = c->next)
+            ;
+        if (!c) {
+            c = chunk_new(NULL, NO_SEG, 0);
+            c->records_of = code;
+            c->align = alignof(struct nos_obj_unwind);
+            c->entry_bytes = record;
+            *tail = c;
+            tail = &c->next;
+        }
+        at = c->data.count;
+        head.start = 0;
+        head.length = u->length;
+        head.scope = 0;
+        head.frame = u->frame;
+        bytes_write(&c->data, at, &head, sizeof head);
+        bytes_write(&c->data, at + sizeof head, u->saved, nosisa_saved_count * sizeof(uint64_t));
+        c->end = c->data.count;
+
+        r = vec_push(&c->relocs);
+        memset(r, 0, sizeof *r);
+        r->kind = NOS_RELOC_IMAGE64;
+        r->place = at + offsetof(struct nos_obj_unwind, start);
+        r->tsegment = u->segment;
+        r->toffset = u->start;
+        r->where = u->where;
+        r->symbol = NOS_NO_INDEX;
+        if (u->scope_segment != NO_SEG) {
+            r = vec_push(&c->relocs);
+            memset(r, 0, sizeof *r);
+            r->kind = NOS_RELOC_IMAGE64;
+            r->place = at + offsetof(struct nos_obj_unwind, scope);
+            r->tsegment = u->scope_segment;
+            r->toffset = u->scope_offset;
+            r->where = u->where;
+            r->symbol = NOS_NO_INDEX;
+        }
+    }
+}
+
+/* 全部の塊を、section の順、作った塊の順にたどる。*s は c の section */
+static struct chunk *next_chunk(struct build *b, struct section **s, struct chunk *c)
+{
+    if (c && c->next)
+        return c->next;
+    if (c && !c->section)
+        return NULL;            /* 作った塊の終わり */
+    for (*s = c ? (*s)->next : sections; *s; *s = (*s)->next)
+        if ((*s)->first)
+            return (*s)->first;
+    return b->made;
+}
+
+/* wrt ..word の相手：インポートか、nos_path の基の関数（5.6） */
+static bool word_target(struct build *b, const struct reloc *r, uint64_t *symbol)
+{
+    uint64_t ext = r->tsegment == NO_SEG ? 0 : raa_read(b->extern_by_seg, r->tsegment >> 1);
+    size_t i;
+
+    if (ext) {
+        if ((b->syms.at[ext - 1].flags & (NOS_SYM_IMPORT | NOS_SYM_EXPORT)) == NOS_SYM_IMPORT && !r->toffset) {
+            *symbol = ext - 1;
+            return true;
+        }
+    } else {
+        for (i = 0; i < b->syms.count; i++) {
+            const struct sym *s = &b->syms.at[i];
+
+            if (s->path_base && s->segment == r->tsegment && s->offset == r->toffset) {
+                *symbol = i;
+                return true;
+            }
+        }
+    }
+    error_at(r->where, "wrt ..word の相手は、インポートか nos_path の基の関数である（docs/nos.md の 5.6）");
+    return false;
+}
+
+/* 書き換えの項の相手を決め、相手の塊に参照の印を付ける。決まらなければ誤り */
+static void resolve_relocs(struct build *b)
+{
+    struct section *s = NULL;
+    struct chunk *c;
+    size_t i;
+
+    for (c = next_chunk(b, &s, NULL); c; c = next_chunk(b, &s, c)) {
+        for (i = 0; i < c->relocs.count; i++) {
+            struct reloc *r = &c->relocs.at[i];
+            uint64_t ext;
+
+            if (r->kind == NOS_RELOC_THREAD_INDEX_RELATIVE32)
+                continue;
+            if (r->word) {
+                word_target(b, r, &r->symbol);
+                continue;
+            }
+            ext = r->tsegment == NO_SEG ? 0 : raa_read(b->extern_by_seg, r->tsegment >> 1);
+            if (ext) {
+                r->symbol = ext - 1;
+            } else if ((r->target = chunk_of(r->tsegment))) {
+                r->target->referenced = true;
+            } else {
+                error_at(r->where, "書き換えの項の相手が、塊の中の位置でも外部の名前でもない");
+            }
+        }
+    }
+}
+
+/* ファイルに入れる塊を決め、添字を付ける：中身か名前を持つ塊、参照される塊、作った塊 */
+static void choose_chunks(struct build *b)
+{
+    struct section *s = NULL;
+    struct chunk *c;
+
+    for (c = next_chunk(b, &s, NULL); c; c = next_chunk(b, &s, c)) {
+        if (chunk_bytes(c) || c->defines || c->referenced || c->cfi) {
+            c->index = b->chunks.count;
+            *vec_push(&b->chunks) = c;
+        }
+    }
+}
+
+/* 参照の相手：塊の先頭にある最初の global の名前。無ければ塊の先頭を指す名前 .nos.chunk.N（5.6） */
+static void choose_anchors(struct build *b)
+{
+    size_t i;
+
+    for (i = 0; i < b->syms.count; i++) {
+        struct sym *s = &b->syms.at[i];
+
+        if (s->chunk && s->scope == NOS_SCOPE_IMAGE && s->offset == s->chunk->start && s->chunk->anchor == NOS_NO_INDEX) {
+            s->chunk->anchor = i;
+            s->chunk->anchor_pos = sym_position(s);
+        }
+    }
+    for (i = 0; i < b->chunks.count; i++) {
+        struct chunk *c = b->chunks.at[i];
+        struct sym *s;
+
+        if (c->cfi && c->anchor == NOS_NO_INDEX)
+            error_at(c->cfi_where, "nos_cfi_entry は、塊を始める global のラベルの直後に書く（docs/nos.md の 5.6）");
+        if (c->anchor != NOS_NO_INDEX || !c->referenced)
+            continue;
+        s = vec_push(&b->syms);
+        memset(s, 0, sizeof *s);
+        s->owned = nasm_asprintf(".nos.chunk.%zu", i);
+        s->name = s->owned;
+        s->chunk = c;
+        s->offset = c->start;
+        s->scope = NOS_SCOPE_LOCAL;
+        s->flags = NOS_SYM_DEFINED | ((chunk_rule(c)->flags & NOS_CHUNK_RULE_THREAD) ? NOS_SYM_THREAD : 0);
+        c->anchor = b->syms.count - 1;
+        c->anchor_pos = 0;
+    }
+}
+
+static int compare_relocs(const void *a, const void *b)
+{
+    const struct reloc *x = a, *y = b;
+
+    return (x->place > y->place) - (x->place < y->place);
+}
+
+/* 塊 c の書き換えの項を、ファイルの項にする */
+static void emit_relocs(struct build *b, struct chunk *c, void *out_vec)
+{
+    VEC_OF(struct nos_relocation) *out = out_vec;
+    size_t i;
+
+    qsort(c->relocs.at, c->relocs.count, sizeof *c->relocs.at, compare_relocs);
+    for (i = 0; i < c->relocs.count; i++) {
+        const struct reloc *r = &c->relocs.at[i];
+        uint64_t symbol = r->symbol;
+        int64_t addend = r->extra;
+        struct nos_relocation *e;
+
+        if (r->target) {
+            symbol = r->target->anchor;
+            addend += r->toffset - r->target->start + (int64_t)r->target->bias - (int64_t)r->target->anchor_pos;
+        } else if (!r->word) {
+            addend += r->toffset;
+        }
+        if (symbol == NOS_NO_INDEX && !(nos_rule_reloc(r->kind)->flags & NOS_RELOC_RULE_NO_SYMBOL))
+            continue;           /* 相手が決まらなかった（resolve_relocs が誤りを出した） */
+        if (reloc_wants_thread(r->kind) && !(b->syms.at[symbol].flags & NOS_SYM_THREAD)) {
+            error_at(r->where, "wrt ..thread と ..thread_direct の相手は、スレッドごとのデータの名前である");
+            continue;
+        }
+        e = vec_push(out);
+        e->offset = r->place - c->start + c->bias;
+        e->symbol = symbol;
+        e->kind = r->kind;
+        e->addend = (uint64_t)addend;
+    }
+}
+
+/* ---- 後始末：ファイル ---- */
+
+struct table_out {
+    uint64_t kind;
+    const void *at;
+    uint64_t bytes, entry_bytes;
+};
+
+static void nos_cleanup(void)
+{
+    struct build b;
+    VEC_OF(struct nos_chunk) chunks = { NULL, 0, 0 };
+    VEC_OF(struct nos_symbol) symbols = { NULL, 0, 0 };
+    VEC_OF(struct nos_relocation) relocations = { NULL, 0, 0 };
+    VEC_OF(struct nos_obj_import) imports = { NULL, 0, 0 };
+    VEC_OF(struct nos_obj_path) paths = { NULL, 0, 0 };
+    struct nos_architecture architecture;
+    struct bytes file = { NULL, 0, 0 };
+    struct table_out tables[8];
+    struct nos_head head;
+    struct nos_fault fault;
+    struct nos_file read;
+    size_t table_count = 0, i, k;
+    uint64_t position;
+
+    memset(&b, 0, sizeof b);
+    b.features.strings = &b.strings;
+
+    place_chunks();
+    label_each(collect_label, &b);
+    apply_marks(&b);
+    make_unwind_chunks(&b);
+    resolve_relocs(&b);
+    choose_chunks(&b);
+    choose_anchors(&b);
+
+    memset(&architecture, 0, sizeof architecture);
+    architecture.name_bytes = strlen(nosisa_architecture);
+    architecture.name = string_add(&b.strings, nosisa_architecture, architecture.name_bytes);
+    architecture.flags = branch_targets ? NOS_ARCHITECTURE_BRANCH_TARGETS : 0;
+
+    /* 塊と書き換えの項 */
+    for (i = 0; i < b.chunks.count; i++) {
+        struct chunk *c = b.chunks.at[i];
+        const struct nos_chunk_rule *rule = chunk_rule(c);
+        struct nos_chunk *e = vec_push(&chunks);
+
+        memset(e, 0, sizeof *e);
+        e->kind = chunk_kind(c);
+        e->flags = (c->section ? c->section->flags : 0) | (c->assumed_by ? NOS_CHUNK_ASSUMED : 0);
+        e->unit = 0;
+        e->align = c->align;
+        e->bytes = chunk_bytes(c);
+        e->table = c->table;
+        e->entry_bytes = c->entry_bytes;
+        if (rule->flags & NOS_CHUNK_RULE_NAMED) {
+            e->name_bytes = strlen(c->section->attached);
+            e->name = string_add(&b.strings, c->section->attached, e->name_bytes);
+        }
+        if (rule->flags & NOS_CHUNK_RULE_CODE) {
+            if (c->assumed_by)
+                check_assumed(c);
+            feature_range(&b.features, &c->features, &e->feature_first, &e->feature_count);
+        }
+        if (e->entry_bytes && e->bytes % e->entry_bytes)
+            nasm_nonfatal("section `%s' の塊の大きさ %"PRIu64" が、項の大きさ %"PRIu64" の倍数でない",
+                          c->section ? c->section->name : c->records_of->section->name, e->bytes, e->entry_bytes);
+        e->reloc_first = relocations.count;
+        emit_relocs(&b, c, &relocations);
+        e->reloc_count = relocations.count - e->reloc_first;
+        if (!e->reloc_count)
+            e->reloc_first = 0;
+    }
+
+    /* 名前、インポート、転送 */
+    for (i = 0; i < b.syms.count; i++) {
+        const struct sym *s = &b.syms.at[i];
+        struct nos_symbol *e = vec_push(&symbols);
+
+        memset(e, 0, sizeof *e);
+        e->name_bytes = strlen(s->name);
+        e->name = string_add(&b.strings, s->name, e->name_bytes);
+        e->scope = s->scope;
+        e->flags = s->flags;
+        e->chunk = NOS_NO_INDEX;
+        e->import_index = NOS_NO_INDEX;
+        if (s->chunk) {
+            e->chunk = s->chunk->index;
+            e->offset = sym_position(s);
+            e->size = s->size;
+            if (e->offset + e->size > chunks.at[e->chunk].bytes)
+                nasm_nonfatal("名前 `%s' の大きさ %"PRIu64" が塊の外へ出る", s->name, s->size);
+        }
+        if (s->library) {
+            const uint64_t flags = s->optional ? NOS_IMPORT_OPTIONAL : 0;
+            const uint64_t bytes = strlen(s->library);
+            const uint64_t at = string_add(&b.strings, s->library, bytes);
+
+            for (k = 0; k < imports.count; k++)
+                if (imports.at[k].library == at && imports.at[k].library_bytes == bytes && imports.at[k].flags == flags)
+                    break;
+            if (k == imports.count) {
+                struct nos_obj_import *m = vec_push(&imports);
+
+                m->library = at;
+                m->library_bytes = bytes;
+                m->flags = flags;
+            }
+            e->import_index = k;
+        }
+    }
+
+    /* 関数の任意の道（照らす順） */
+    for (i = 0; i < assumes.count; i++) {
+        struct assume *a = &assumes.at[i];
+        struct sym *base, *entry;
+        uint64_t first, count;
+
+        if (!a->base.name || !(base = sym_by_label(&b, a->base.name)) || !(entry = sym_by_label(&b, a->target.name)))
+            continue;
+        feature_range(&b.features, &a->features, &first, &count);
+        for (k = 0; k < (a->cpus.count ? a->cpus.count : 1); k++) {
+            struct nos_obj_path *p = vec_push(&paths);
+
+            memset(p, 0, sizeof *p);
+            p->base = base - b.syms.at;
+            p->entry = entry - b.syms.at;
+            p->feature_first = first;
+            p->feature_count = count;
+            if (a->cpus.count) {
+                p->cpu_bytes = strlen(a->cpus.at[k]);
+                p->cpu = string_add(&b.strings, a->cpus.at[k], p->cpu_bytes);
+            }
+        }
+    }
+
+    if (erropt.worst >= ERR_NONFATAL)
+        goto done;
+
+    /* 表は種類の昇順（3.1）。空の表は一覧に入れない */
+    {
+        const struct table_out all[] = {
+            { NOS_TABLE_STRINGS, b.strings.bytes.at, b.strings.bytes.count, 0 },
+            { NOS_TABLE_NAMES, b.features.names.at, b.features.names.count * sizeof(struct nos_name),
+              sizeof(struct nos_name) },
+            { NOS_TABLE_ARCHITECTURES, &architecture, sizeof architecture, sizeof architecture },
+            { NOS_TABLE_CHUNKS, chunks.at, chunks.count * sizeof(struct nos_chunk), sizeof(struct nos_chunk) },
+            { NOS_TABLE_SYMBOLS, symbols.at, symbols.count * sizeof(struct nos_symbol), sizeof(struct nos_symbol) },
+            { NOS_TABLE_RELOCATIONS, relocations.at, relocations.count * sizeof(struct nos_relocation),
+              sizeof(struct nos_relocation) },
+            { NOS_TABLE_OBJECT_IMPORTS, imports.at, imports.count * sizeof(struct nos_obj_import),
+              sizeof(struct nos_obj_import) },
+            { NOS_TABLE_OBJECT_PATHS, paths.at, paths.count * sizeof(struct nos_obj_path), sizeof(struct nos_obj_path) },
+        };
+
+        static_assert(ARRAY_SIZE(all) == ARRAY_SIZE(tables), "tables");
+        for (i = 0; i < ARRAY_SIZE(all); i++)
+            if (all[i].bytes)
+                tables[table_count++] = all[i];
+    }
+
+    /* 置き場：頭、表の一覧、表、塊の中身。どれも 8 byte に揃える */
+    position = sizeof head + table_count * sizeof(struct nos_table);
+    for (i = 0; i < table_count; i++)
+        position = align_up(position, sizeof(uint64_t)) + tables[i].bytes;
+    for (i = 0; i < b.chunks.count; i++) {
+        if (!(chunk_rule(b.chunks.at[i])->flags & NOS_CHUNK_RULE_CONTENT) || !chunks.at[i].bytes)
+            continue;
+        position = align_up(position, sizeof(uint64_t));
+        chunks.at[i].data_offset = position;
+        position += chunks.at[i].bytes;
+    }
+
+    memset(&head, 0, sizeof head);
+    head.magic = NOS_MAGIC_U64;
+    head.kind = NOS_KIND_OBJECT;
+    head.head_bytes = sizeof head;
+    head.tables = sizeof head;
+    head.table_count = table_count;
+    head.table_bytes = sizeof(struct nos_table);
+    bytes_write(&file, 0, &head, sizeof head);
+    bytes_write(&file, sizeof head, NULL, table_count * sizeof(struct nos_table));
+    for (i = 0; i < table_count; i++) {
+        struct nos_table entry = {
+            .kind = tables[i].kind,
+            .architecture = NOS_NO_INDEX,
+            .offset = align_up(file.count, sizeof(uint64_t)),
+            .bytes = tables[i].bytes,
+            .entry_bytes = tables[i].entry_bytes,
+            .flags = 0,
+        };
+
+        bytes_write(&file, entry.offset, tables[i].at, tables[i].bytes);
+        memcpy(file.at + head.tables + i * sizeof entry, &entry, sizeof entry);
+    }
+    for (i = 0; i < b.chunks.count; i++) {
+        const struct chunk *c = b.chunks.at[i];
+        const struct nos_chunk *e = &chunks.at[i];
+
+        if (!e->data_offset)
+            continue;
+        bytes_write(&file, e->data_offset, NULL, e->bytes);
+        if (c->cfi) {
+            uint8_t id[sizeof(uint64_t)];
+
+            memset(file.at + e->data_offset, nosisa_trap, c->bias - sizeof id);
+            for (k = 0; k < sizeof id; k++)
+                id[k] = (uint8_t)(c->cfi_id >> (8 * k));
+            memcpy(file.at + e->data_offset + c->bias - sizeof id, id, sizeof id);
+        }
+        memcpy(file.at + e->data_offset + c->bias, c->data.at, c->data.count);
+    }
+    if (file.count != position)
+        panic();
+
+    /* 9 章の読み手に通す。file の記憶は nasm_realloc の物で、8 byte に揃っている */
+    fault = nos_read(file.at, file.count, &read);
+    if (fault.status != NOS_OK)
+        nasm_fatal("書いた .NOBJ が common/nos_read.h の読み手を通らない：%s（表 %"PRIu64"、項 %"PRId64"）",
+                   nos_status_text(fault.status), fault.table,
+                   fault.entry == NOS_NO_INDEX ? (int64_t)-1 : (int64_t)fault.entry);
+    nasm_write(file.at, file.count, ofile);
+
+done:
+    vec_free(&file);
+    vec_free(&chunks);
+    vec_free(&symbols);
+    vec_free(&relocations);
+    vec_free(&imports);
+    vec_free(&paths);
+    for (i = 0; i < b.syms.count; i++) {
+        nasm_free(b.syms.at[i].owned);
+        nasm_free(b.syms.at[i].library);
+    }
+    vec_free(&b.syms);
+    vec_free(&b.chunks);
+    while (b.made) {
+        struct chunk *next = b.made->next;
+
+        chunk_free(b.made);
+        b.made = next;
+    }
+    vec_free(&b.features.names);
+    hash_free_all(&b.features.index, true);
+    hash_free_all(&b.strings.index, true);
+    vec_free(&b.strings.bytes);
+    hash_free_all(&b.by_label, true);
+    raa_free(b.extern_by_seg);
+    nos_reset();
+    while (sections) {
+        struct section *next = sections->next;
+
+        nasm_free(sections->name);
+        nasm_free(sections->attached);
+        nasm_free(sections);
+        sections = next;
+    }
+    sections_tail = &sections;
+    hash_free(&section_index);
+}
 
 const struct ofmt of_nos = {
-    "Nocturne の .NOS オブジェクト（x86-64）",
+    "Nocturne のオブジェクト（.NOBJ、docs/nos.md の 5 章）",
     "nos",
     ".NOBJ",
-    OFMT_ZERODATA,
     64,
     null_debug_arr,
     &null_debug_form,
-    nos_stdmac,
+    &nos_stdmac,
     nos_init,
-    null_reset,
-    nos_out,
-    nos_symdef,
+    nos_reset,
+    nos_output,
     nos_section,
-    NULL, /* herelabel */
+    nos_herelabel,
     nos_sectalign,
-    null_segbase,
-    null_directive,
+    nos_segbase,
+    nos_directive,
     nos_cleanup,
-    NULL /* pragmas */
+    NULL
 };
-
-#endif /* OF_NOS */

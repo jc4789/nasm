@@ -25,6 +25,10 @@ extern macros_t nasm_stdmac_tasm;
 extern macros_t nasm_stdmac_nasm;
 extern macros_t nasm_stdmac_version;
 
+/* --- From output/outnos.mac via macros.pl -> macros.c --- */
+
+extern macros_t nos_stdmac;
+
 struct use_package {
     const char *package;
     macros_t *macros;

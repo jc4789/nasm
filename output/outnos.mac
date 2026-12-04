@@ -1,203 +1,82 @@
 ;; SPDX-License-Identifier: BSD-2-Clause
 ;; Copyright (c) Nocturne contributors.
 
+;; -f nos の標準マクロ（docs/nos.md の 5.6）。大きさと種類の値は outnos.c の nos_init が common/nos.h から定義する。
+
 OUT: nos
 %define __?SECT?__ [section .text]
 
-;; ---- 平坦 64 bit 巻き戻し表（docs/nocturne-native-abi.md §0、common/nos.h） ----
-;;
-;; nos_image_dq 値
-;;   イメージ先頭からのオフセットを 8 byte（NOS_RELOC_IMAGE64）で書く。
-;;   値はラベルまたは式とし、無い印の 0 のみ数値で書ける。
-%macro nos_image_dq 1
-    %ifnum %1
-        %if (%1) != 0
-            %error nos_image_dq: 数で書けるのは 0（無い印）だけ。アドレスはラベルで書く
-        %endif
-        dq 0
-    %else
-        dq (%1) wrt ..image
-    %endif
+%imacro nos_assumes 1+.nolist
+[nos_assumes %1]
 %endmacro
 
-;; nos_unwind 先頭, 終わり, 基準, オフセット, スコープ [, レジスター, n]...
-;;   関数一つ（呼び出し命令の範囲）の自己完結巻き戻し記録（80 byte、struct nos_obj_unwind）を
-;;   unwind チャンクへ書き出し、元のセクションへ戻る。
-;;     先頭、終わり：範囲の先頭と範囲外の最初のアドレス（同じ code チャンクのラベル）。長さは 終わり - 先頭
-;;     基準      ：フレーム上端 F の基準レジスター（rsp または rbp）
-;;     オフセット  ：F = 基準 + オフセット（8 の倍数）。F は呼ばれた関数が戻った直後の呼んだ側の rsp
-;;     スコープ   ：CONSTANT 領域に置いた struct nos_unwind_scope のラベル。片付けも捕捉も無ければ 0
-;;     レジスター, n：保存済みレジスター（rbx、rbp、r12、r13、r14、r15）とその場所 [F - 8n]（n は 2 以上）。
-;;                  未保存のレジスターは書かない。
-;;   例（rbp を基準にし、rbp を [F - 16]、rbx を [F - 24] に保存する関数）：
-;;     nos_unwind f, f.end, rbp, 16, 0, rbp, 2, rbx, 3
-%macro nos_unwind 5-*
-    %push nos_unwind
-    %assign %$rbx 0
-    %assign %$rbp 0
-    %assign %$r12 0
-    %assign %$r13 0
-    %assign %$r14 0
-    %assign %$r15 0
-    %ifidni %3, rsp
-        %assign %$base 0
-    %elifidni %3, rbp
-        %assign %$base 1
-    %else
-        %error nos_unwind: 基準は rsp か rbp
-        %assign %$base 0
-    %endif
-    %if ((%4) & 7) != 0
-        %error nos_unwind: オフセットは 8 の倍数
-    %endif
-    %if (%0 - 5) % 2 != 0
-        %error nos_unwind: レジスターと場所は組で書く
-    %else
-        %rotate 5
-        %rep (%0 - 5) / 2
-            %assign %$n (%2)
-            %if %$n < 2
-                %error nos_unwind: 保存の場所 n は 2 以上
-            %endif
-            %ifidni %1, rbx
-                %if %$rbx != 0
-                    %error nos_unwind: rbx が二度書かれている
-                %endif
-                %assign %$rbx %$n
-            %elifidni %1, rbp
-                %if %$rbp != 0
-                    %error nos_unwind: rbp が二度書かれている
-                %endif
-                %assign %$rbp %$n
-            %elifidni %1, r12
-                %if %$r12 != 0
-                    %error nos_unwind: r12 が二度書かれている
-                %endif
-                %assign %$r12 %$n
-            %elifidni %1, r13
-                %if %$r13 != 0
-                    %error nos_unwind: r13 が二度書かれている
-                %endif
-                %assign %$r13 %$n
-            %elifidni %1, r14
-                %if %$r14 != 0
-                    %error nos_unwind: r14 が二度書かれている
-                %endif
-                %assign %$r14 %$n
-            %elifidni %1, r15
-                %if %$r15 != 0
-                    %error nos_unwind: r15 が二度書かれている
-                %endif
-                %assign %$r15 %$n
-            %else
-                %error nos_unwind: 保存できるレジスターは rbx、rbp、r12、r13、r14、r15
-            %endif
-            %rotate 2
-        %endrep
-        ;; 5 + 組の数 × 2 = 引数の数だけ回転したので、%1..%5 は元の並びに戻っている
-        %ifid %1
-            [section .unwind.%1 unwind]
-        %else
-            [section .unwind unwind]
-        %endif
-            dq (%1) wrt ..image
-            dq (%2) - (%1)
-            dq ((%4) & ~7) | %$base
-            dq %$rbx, %$rbp, %$r12, %$r13, %$r14, %$r15
-            nos_image_dq %5
-        __?SECT?__
-    %endif
-    %pop
+%imacro nos_path 1+.nolist
+[nos_path %1]
 %endmacro
 
-;; nos_unwind_scope マッチャー, sites, site_count, clauses, clause_count
-;;   関数スコープの例外捕捉・片付け表（40 byte、struct nos_unwind_scope）。
-;;   CONSTANT 領域（align=8）に置く。
-;;     マッチャー：型照合関数アドレスを置く 8 byte の BOUND スロットのラベル（型捕捉無ければ 0）
-;;     sites    ：struct nos_unwind_site[site_count] のラベル（無ければ 0）
-;;     clauses  ：struct nos_unwind_clause[clause_count] のラベル（無ければ 0）
-%macro nos_unwind_scope 5
-    nos_image_dq %1
-    nos_image_dq %2
-    dq %3
-    nos_image_dq %4
-    dq %5
+%imacro nos_table 1+.nolist
+[nos_table %1]
 %endmacro
 
-;; nos_unwind_site 先頭, 終わり, 着地, clause_first, clause_count
-;;   呼び出し位置範囲の項（40 byte、struct nos_unwind_site）。
-;;   範囲 [先頭, 終わり)、着地先ラベル（無ければ 0）、clauses[] 内の開始添字と節数
-;;   （landing != 0 かつ clause_count == 0 なら片付けのみ）。
-%macro nos_unwind_site 5
-    nos_image_dq %1
-    dq (%2) - (%1)
-    nos_image_dq %3
-    dq %4
-    dq %5
+%imacro nos_branch_targets 0.nolist
+[nos_branch_targets]
 %endmacro
 
-;; nos_unwind_clause 種類, selector, 型
-;;   個別節（24 byte、struct nos_unwind_clause、CONSTANT 領域）。
-;;     種類    ：cleanup (0) / catch_all (1) / catch (2)
-;;     selector：着地時に rdx へ渡す番号（cleanup は 0）
-;;     型      ：catch のときは CONSTANT 内の struct n_cxx_type のラベル（IMAGE64）、ほかは 0
-%macro nos_unwind_clause 3
-    %push nos_unwind_clause
-    %ifidni %1, cleanup
-        %assign %$kind 0
-    %elifidni %1, catch_all
-        %assign %$kind 1
-    %elifidni %1, catch
-        %assign %$kind 2
-    %elifnum %1
-        %if (%1) == 0 || (%1) == 1 || (%1) == 2
-            %assign %$kind (%1)
-        %else
-            %error nos_unwind_clause: 種類は cleanup (0)・catch_all (1)・catch (2) のどれか
-            %assign %$kind 0
-        %endif
-    %else
-        %error nos_unwind_clause: 種類は cleanup (0)・catch_all (1)・catch (2) のどれか
-        %assign %$kind 0
-    %endif
-    %if %$kind == 0
-        %ifnum %2
-            %if (%2) != 0
-                %error nos_unwind_clause: cleanup の selector は 0
-            %endif
-        %endif
-        %ifnum %3
-            %if (%3) != 0
-                %error nos_unwind_clause: cleanup の型は 0
-            %endif
-        %else
-            %error nos_unwind_clause: cleanup の型は 0
-        %endif
-        dq 0
-        dq %2
-        dq 0
-    %elif %$kind == 1
-        %ifnum %3
-            %if (%3) != 0
-                %error nos_unwind_clause: catch_all の型は 0
-            %endif
-        %else
-            %error nos_unwind_clause: catch_all の型は 0
-        %endif
-        dq 1
-        dq %2
-        dq 0
-    %else
-        %ifnum %3
-            %error nos_unwind_clause: catch には型記述子のラベルが要る
-            dq 2
-            dq %2
-            dq 0
-        %else
-            dq 2
-            dq %2
-            dq (%3) wrt ..image
-        %endif
-    %endif
-    %pop
+%imacro nos_unwind 1+.nolist
+[nos_unwind %1]
+%endmacro
+
+;; 型の識別子を塊の先頭に置き、入口を ENDBR64 で始める
+%imacro nos_cfi_entry 1.nolist
+[nos_cfi_entry %1]
+    endbr64
+%endmacro
+
+;; 呼ぶ先 %1 の直前の 8 byte が型 %2 の識別子か照らし、違えば止める。r11 とフラグを壊す
+%imacro nos_cfi_check 2.nolist
+    mov r11, -__?nos_cfi?__(%2)
+    add r11, [%1 - 8]
+    jz %%same
+    ud2
+%%same:
+%endmacro
+
+;; イメージの中の位置の語。0 は「無い」
+%imacro __?nos_image_word?__ 1.nolist
+%ifnum %1
+%if %1
+%error 位置の語に数で書けるのは 0（無い）だけである
+%endif
+    dq 0
+%else
+    dq %1 wrt ..image
+%endif
+%endmacro
+
+;; struct nos_unwind_scope：照らす関数の語、場所の表、場所の数、節の表、節の数 [, 旗の名前]
+%imacro nos_unwind_scope 5-6.nolist
+    dq __?nos_unwind_scope_bytes?__
+%if %0 > 5
+    dq __?nos_scope_%6?__
+%else
+    dq 0
+%endif
+    __?nos_image_word?__ %1
+    __?nos_image_word?__ %2
+    dq %3, __?nos_unwind_site_bytes?__
+    __?nos_image_word?__ %4
+    dq %5, __?nos_unwind_clause_bytes?__
+%endmacro
+
+;; struct nos_unwind_site：先頭、終わり、着地（0 は無い）、最初の節、節の数
+%imacro nos_unwind_site 5.nolist
+    dq %1 wrt ..image, %2 - %1
+    __?nos_image_word?__ %3
+    dq %4, %5
+%endmacro
+
+;; struct nos_unwind_clause：種類（cleanup、catch_all、catch）、着地に渡す番号、型の記録の語（0 は無い）
+%imacro nos_unwind_clause 3.nolist
+    dq __?nos_clause_%1?__, %2
+    __?nos_image_word?__ %3
 %endmacro

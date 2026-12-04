@@ -282,6 +282,32 @@ int stdscan(void *private_data, struct tokenval *tv)
     return i;
 }
 
+/*
+ * $"…"：字に決まりの無い識別子（N! の名前。docs/nos.md の 5.6）。引用符の中を文字列と同じ決まりで読み、その bytes を
+ * 名前にする。scan.bufptr は開きの引用符を指す。
+ */
+static int stdscan_quoted_symbol(struct tokenval *tv)
+{
+    const char quote = *scan.bufptr;
+    char *start = scan.bufptr;
+    char *end;
+    size_t len = nasm_unquote(start, &end);
+
+    if (*end != quote) {
+        nasm_nonfatal("`$%c' で始まる名前の引用符が閉じていない", quote);
+        scan.bufptr = end;
+        return tv->t_type = TOKEN_ERRSTR;
+    }
+    scan.bufptr = end + 1;
+    if (len == 0 || memchr(start, '\0', len)) {
+        nasm_nonfatal("`$%c…%c' の名前は空でなく、NUL を含まない", quote, quote);
+        return tv->t_type = TOKEN_ERRSTR;
+    }
+    tv->t_len = len;
+    tv->t_charptr = stdscan_copy(start, len);
+    return tv->t_type = TOKEN_ID;
+}
+
 /* Skip id chars and return an appropriate string */
 static int stdscan_symbol(struct tokenval *tv)
 {
@@ -341,6 +367,8 @@ static int stdscan_token(struct tokenval *tv)
         if (*scan.bufptr == '$' && !nasm_isidchar(scan.bufptr[1])) {
             scan.bufptr++;
             return tv->t_type = TOKEN_BASE;
+        } else if (nasm_isquote(*scan.bufptr)) {
+            return stdscan_quoted_symbol(tv);
         } else if (nasm_isidchar(*scan.bufptr)) {
             /* $-escaped symbol that does NOT start with $ */
             return stdscan_symbol(tv);

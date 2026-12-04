@@ -30,6 +30,7 @@ CC		= @CC@
 CFLAGS		= @CFLAGS@
 CPPFLAGS	= @CPPFLAGS@
 ZLIBINC         = @ZLIBINC@
+NOCTURNE_OS_DIR = @NOCTURNE_OS_DIR@
 BUILD_CFLAGS	= $(CPPFLAGS) $(CFLAGS) @DEFS@
 INTERNAL_CFLAGS = -I$(srcdir) -I$(objdir) \
 		  -I$(srcdir)/include -I$(objdir)/include \
@@ -37,6 +38,7 @@ INTERNAL_CFLAGS = -I$(srcdir) -I$(objdir) \
 		  -I$(srcdir)/asm -I$(objdir)/asm \
 		  -I$(srcdir)/disasm -I$(objdir)/disasm \
 		  -I$(srcdir)/output -I$(objdir)/output \
+		  -I$(NOCTURNE_OS_DIR) \
 		  $(ZLIBINC)
 EXTRA_CFLAGS    =
 ALL_CFLAGS	= $(BUILD_CFLAGS) $(INTERNAL_CFLAGS) $(EXTRA_CFLAGS)
@@ -164,7 +166,7 @@ LIBOBJ_COM = \
 	nasmlib/raa.$(O) nasmlib/saa.$(O) \
 	nasmlib/strlist.$(O) \
 	nasmlib/perfhash.$(O) nasmlib/badenum.$(O) \
-	nasmlib/readnum.$(O) \
+	nasmlib/readnum.$(O) nasmlib/cfiid.$(O) \
 	\
 	common/common.$(O) common/errstubs.$(O) \
 	\
@@ -179,14 +181,7 @@ WARNOBJ   = asm/warnings.$(O)
 WARNFILES = asm/warnings_c.h include/warnings.h doc/warnings.src
 
 OUTPUTOBJ = \
-	output/outform.$(O) output/outlib.$(O) \
-	output/nulldbg.$(O) output/nullout.$(O) \
-	output/outbin.$(O) output/outaout.$(O) output/outcoff.$(O) \
-	output/outelf.$(O) \
-	output/outobj.$(O) output/outas86.$(O) \
-	output/outdbg.$(O) output/outieee.$(O) output/outmacho.$(O) \
-	output/outnos.$(O) \
-	output/codeview.$(O)
+	output/nulldbg.$(O) output/outnos.$(O) output/nosisa.$(O)
 
 # Assembler-only library objects
 LIBOBJ_ASM = \
@@ -608,12 +603,6 @@ config/config.h: config.status
 
 
 #
-# Synchronize auxiliary Makefiles
-#
-syncfiles: $(tools)/syncfiles.pl
-	$(RUNPERL) $(tools)/syncfiles.pl Makefile.in Mkfiles/*.mak
-
-#
 # Does this version of this file have external dependencies?  This definition
 # will be automatically updated by mkdep.pl as needed.
 #
@@ -636,8 +625,8 @@ dep: Makefile.dep
 # be invoked manually or via "make dist".  It should be run before
 # creating release archives.
 #
-alldeps: syncfiles $(PERLREQ) $(tools)/mkdep.pl
-	$(RUNPERL) $(tools)/mkdep.pl -i -M Makefile.in Mkfiles/*.mak -- \
+alldeps: $(PERLREQ) $(tools)/mkdep.pl
+	$(RUNPERL) $(tools)/mkdep.pl -i -M Makefile.in -- \
 		$(DEPDIRS)
 	$(RM_F) *.dep
 	if [ -f config.status ]; then \
@@ -646,8 +635,8 @@ alldeps: syncfiles $(PERLREQ) $(tools)/mkdep.pl
 
 # Strip internal dependency information from all Makefiles; this makes
 # the output good for git checkin
-cleandeps: syncfiles $(PERLREQ) $(tools)/mkdep.pl
-	$(RUNPERL) $(tools)/mkdep.pl -e -M Makefile.in Mkfiles/*.mak -- \
+cleandeps: $(PERLREQ) $(tools)/mkdep.pl
+	$(RUNPERL) $(tools)/mkdep.pl -e -M Makefile.in -- \
 		$(DEPDIRS)
 	$(RM_F) *.dep
 	if [ -f config.status ]; then \

@@ -98,16 +98,12 @@ equ
 ;     Tokens put in this part of the list will be forwarded to the
 ;     backend ofmt->directive() method.
 #special ofmt
-export				; outcoff, outobj
-group				; outobj
-import				; outobj
-library				; outrdf2
-map				; outbin
-module				; outrdf2
-org				; outbin
-osabi				; outelf
-safeseh				; outcoff
-uppercase			; outieee, outobj
+nos_assumes			; outnos（docs/nos.md の 5.6）
+nos_path			; outnos
+nos_table			; outnos
+nos_branch_targets		; outnos
+nos_cfi_entry			; outnos
+nos_unwind			; outnos
 
 ; --- The following are tokens used in pragmas, not actual directives.
 ;     They will not be accepted as directives.
@@ -118,10 +114,3 @@ limit
 
 ; --- Listing pragmas
 options
-
-; --- Backend-specific pragmas
-subsections_via_symbols		; macho
-no_dead_strip			; macho
-maxdump				; dbg
-nodepend			; obj
-noseclabels			; dbg

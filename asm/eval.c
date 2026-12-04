@@ -17,6 +17,7 @@
 #include "labels.h"
 #include "floats.h"
 #include "assemble.h"
+#include "cfiid.h"
 
 #define TEMPEXPRS_DELTA 128
 #define TEMPEXPR_DELTA 8
@@ -755,6 +756,35 @@ static expr *eval_strfunc(enum strfunc type, const char *name)
     return finishtemp();
 }
 
+/* __?nos_cfi?__("型")：関数の型の N! の符号化の識別子（docs/nos.md の 5.6）。文字列の bytes をそのまま使う */
+static expr *eval_cfi_id(void)
+{
+    uint64_t id;
+
+    scan();
+    if (tt != '(') {
+        nasm_nonfatal("expecting `(' after __?nos_cfi?__");
+        return NULL;
+    }
+    scan();
+    if (tt != TOKEN_STR) {
+        nasm_nonfatal("__?nos_cfi?__ の引数は、関数の型の N! の符号化の文字列");
+        return NULL;
+    }
+    id = nos_cfi_id(tokval->t_charptr, tokval->t_inttwo);
+    scan();
+    if (tt != ')') {
+        nasm_nonfatal("expecting `)'");
+        return NULL;
+    }
+
+    begintemp();
+    addtotemp(EXPR_SIMPLE, (int64_t)id);
+
+    scan();
+    return finishtemp();
+}
+
 static int64_t eval_ifunc(int64_t val, enum ifunc func)
 {
     uint64_t uval = (uint64_t)val;
@@ -875,6 +905,9 @@ static expr *expr6(void)
 
     case TOKEN_STRFUNC:
         return eval_strfunc(tokval->t_integer, tokval->t_charptr);
+
+    case TOKEN_CFI_ID:
+        return eval_cfi_id();
 
     case '(':
         scan();

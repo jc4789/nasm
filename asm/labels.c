@@ -117,33 +117,19 @@ static const char *prevlabel;
 static bool initialized = false;
 
 /*
- * Emit a symdef to the output and the debug format backends.
+ * Tell the debug format about a label, and decide in the stabilizing pass
+ * which externs were referenced.
  */
 static void out_symdef(union label *lptr)
 {
     int backend_type;
-    int64_t backend_offset;
 
-    /* Backend-defined special segments are passed to symdef immediately */
-    if (pass_final()) {
-        /* Emit special fixups for globals and commons */
-        switch (lptr->defn.type) {
-        case LBL_GLOBAL:
-        case LBL_REQUIRED:
-        case LBL_COMMON:
-            if (lptr->defn.special)
-                ofmt->symdef(lptr->defn.mangled, 0, 0, 3, lptr->defn.special);
-            break;
-        default:
-            break;
-        }
+    if (pass_final())
         return;
-    }
 
     if (pass_type() != PASS_STAB && lptr->defn.type != LBL_BACKEND)
         return;
 
-    /* Clean up this hack... */
     switch(lptr->defn.type) {
     case LBL_EXTERN:
         /* If not seen in the previous or this pass, drop it */
@@ -157,24 +143,16 @@ static void out_symdef(union label *lptr)
     case LBL_GLOBAL:
     case LBL_REQUIRED:
         backend_type = 1;
-        backend_offset = lptr->defn.offset;
         break;
     case LBL_COMMON:
         backend_type = 2;
-        backend_offset = lptr->defn.size;
         break;
     default:
         backend_type = 0;
-        backend_offset = lptr->defn.offset;
         break;
     }
 
-    /* Might be necessary for a backend symbol */
     mangle_label_name(lptr);
-
-    ofmt->symdef(lptr->defn.mangled, lptr->defn.segment,
-                 backend_offset, backend_type,
-                 lptr->defn.special);
 
     /*
      * NASM special symbols are not passed to the debug format; none
@@ -565,6 +543,33 @@ void define_label(const char *label, int32_t segment,
 
     if (lastdef != lpass)
         out_symdef(lptr);
+}
+
+/*
+ * 全部のラベルを、作った順に fn に渡す。出力形式が、組み終えた後に名前の表を作るために使う。宣言だけで定義の無い
+ * global も渡る。
+ */
+void label_each(void (*fn)(const struct label_info *info, void *ctx), void *ctx)
+{
+    union label *lptr = ldata;
+
+    while (lptr != lfree) {
+        struct label_info info;
+
+        if (lptr->admin.movingon == END_BLOCK) {
+            lptr = lptr->admin.next;
+            continue;
+        }
+        info.label   = lptr->defn.label;
+        info.name    = mangle_label_name(lptr);
+        info.type    = lptr->defn.type;
+        info.defined = lptr->defn.defined != 0;
+        info.segment = lptr->defn.segment;
+        info.offset  = lptr->defn.offset;
+        info.special = lptr->defn.special;
+        fn(&info, ctx);
+        lptr++;
+    }
 }
 
 /*

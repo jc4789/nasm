@@ -415,6 +415,12 @@ PCOMMIT         void                            [       66 0f ae f8]            
 $wdq   CLZERO	ax#				[-:	a# 0f 01 fc]				AMD,CLZERO
        CLZERO	void				[	0f 01 fc]				AMD,CLZERO,ND
 
+; AMD APM 第 3 巻
+INVLPGB		void				[	0f 01 fe]				AMD,INVLPGB,PRIV
+TLBSYNC		void				[	0f 01 ff]				AMD,INVLPGB,PRIV
+RDPRU		void				[	0f 01 fd]				AMD,RDPRU
+MCOMMIT		void				[	f3 0f 01 fa]				AMD,MCOMMIT
+
 INVD		void				[	   0f 08]				486,PRIV
 WBINVD		void				[	np 0f 09]				486,PRIV
 WBNOINVD	void				[	f3 0f 09]				WBNOINVD,PRIV
@@ -1355,6 +1361,9 @@ PVALIDATE	void				[       f2 0f 01 ff]				VMX,AMD
 RMPADJUST	void				[       f3 0f 01 fe]				VMX,AMD
 VMGEXIT		void				[       f2 0f 01 c1]				VMX,AMD
 VMGEXIT		void				[       f3 0f 01 c1]				VMX,AMD
+PSMASH		void				[	f3 0f 01 ff]				VMX,AMD,PRIV,LONG
+RMPUPDATE	void				[	f2 0f 01 fe]				VMX,AMD,PRIV,LONG
+RMPQUERY	void				[	f3 0f 01 fd]				AMD,RMPQUERY,PRIV,LONG
 
 ;# Tejas New Instructions (SSSE3)
 PABSB		mmxreg,mmxrm			[rm:	np 0f38 1c /r]				SSSE3,MMX,SQ

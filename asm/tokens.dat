@@ -125,6 +125,9 @@ __?ilog2w?__
 __?ilog2f?__
 __?ilog2c?__
 
+% TOKEN_CFI_ID, 0, 0, 0
+__?nos_cfi?__
+
 % TOKEN_*, 0, 0, 0
 seg
 wrt

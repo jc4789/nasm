@@ -196,7 +196,8 @@ if_("AESKLEWIDE_KL",     "AES wide key locker");
 # Single-instruction CPUID bits without additional help text
 my @oneins = qw(invpcid prefetchwt1 pbndkb pconfig wbnoinvd serialize
 		lkgs wrmsrns clflushopt clwb rdrand rdseed rdpid lzcnt
-		ptwrite cldemote movdiri movdir64b clzero movbe movrs);
+		ptwrite cldemote movdiri movdir64b clzero movbe movrs
+		invlpgb rdpru mcommit rmpquery);
 foreach my $ins (@oneins) {
     if_($ins, "\U$ins\E instruction");
 }

@@ -392,25 +392,41 @@ bool process_directives(char *directive)
         char *sizestr;
         bool rn_error;
 
-        if (*value == '$') {
-            value++;        /* skip escaping $ if present */
-            validid = nasm_isidchar(*value);
-            if (globl.dollarhex)
-                validid &= !nasm_isnumstart(*value);
-        } else {
-            validid = nasm_isidstart(*value);
-        }
+        if (value[0] == '$' && nasm_isquote(value[1])) {
+            /* $"…"：字に決まりの無い名前（docs/nos.md の 5.6） */
+            const char quote = value[1];
+            char *end;
+            size_t len = nasm_unquote(value + 1, &end);
 
-        q = value;
-        if (validid) {
-            q++;
-            while (*q && *q != ':' && !nasm_isspace(*q)) {
-                if (!nasm_isidchar(*q))
-                    validid = false;
+            value++;
+            validid = *end == quote && len != 0 && !memchr(value, '\0', len);
+            q = validid ? end + 1 : end;
+        } else {
+            if (*value == '$') {
+                value++;        /* skip escaping $ if present */
+                validid = nasm_isidchar(*value);
+                if (globl.dollarhex)
+                    validid &= !nasm_isnumstart(*value);
+            } else {
+                validid = nasm_isidstart(*value);
+            }
+
+            q = value;
+            if (validid) {
                 q++;
+                while (*q && *q != ':' && !nasm_isspace(*q)) {
+                    if (!nasm_isidchar(*q))
+                        validid = false;
+                    q++;
+                }
             }
         }
         if (!validid) {
+            nasm_nonfatal("identifier expected after %s, got `%s'",
+			  directive, fullvalue);
+            break;
+        }
+        if (*q && *q != ':' && !nasm_isspace(*q)) {
             nasm_nonfatal("identifier expected after %s, got `%s'",
 			  directive, fullvalue);
             break;

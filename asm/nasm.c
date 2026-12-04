@@ -48,14 +48,6 @@ static void parse_cmdline(int, char **, int);
 static void assemble_file(const char *, struct strlist *);
 static void help(FILE *out, const char *what);
 
-static bool using_debug_info;
-static const char *debug_format;
-static bool debug_format_owned;
-
-#ifndef ABORT_ON_PANIC
-# define ABORT_ON_PANIC 0
-#endif
-static bool abort_on_panic = ABORT_ON_PANIC;
 static bool keep_all;
 
 bool tasm_compatible_mode = false;
@@ -75,9 +67,8 @@ static const char *errname;
 
 static int64_t globallineno;    /* for forward-reference tracking */
 
-const struct ofmt *ofmt = &OF_DEFAULT;
-const struct ofmt_alias *ofmt_alias = NULL;
-const struct dfmt *dfmt;
+const struct ofmt *ofmt = &of_nos;
+const struct dfmt *dfmt = &null_debug_form;
 
 errflags errflags_never = 0;	/* Error flags to unconditionally suppress */
 
@@ -393,27 +384,8 @@ static void define_macros(void)
         pp_pre_define(temp);
     }
 
-    if (oct->have_posix) {
-        snprintf(temp, sizeof temp, "__?POSIX_TIME?__=%"PRId64, oct->posix);
-        pp_pre_define(temp);
-    }
-
-    /*
-     * In case if output format is defined by alias
-     * we have to put shortname of the alias itself here
-     * otherwise ABI backward compatibility gets broken.
-     */
-    snprintf(temp, sizeof(temp), "__?OUTPUT_FORMAT?__=%s",
-             ofmt_alias ? ofmt_alias->shortname : ofmt->shortname);
+    snprintf(temp, sizeof(temp), "__?OUTPUT_FORMAT?__=%s", ofmt->shortname);
     pp_pre_define(temp);
-
-    /*
-     * Debug format, if any
-     */
-    if (dfmt != &null_debug_form) {
-        snprintf(temp, sizeof(temp), "__?DEBUG_FORMAT?__=%s", dfmt->shortname);
-        pp_pre_define(temp);
-    }
 }
 
 /*
@@ -484,26 +456,6 @@ static void emit_dependencies(struct strlist *list)
         fclose(deps);
 }
 
-/* Convert a struct tm to a POSIX-style time constant */
-static int64_t make_posix_time(const struct tm *tm)
-{
-    int64_t t;
-    int64_t y = tm->tm_year;
-
-    /* See IEEE 1003.1:2004, section 4.14 */
-
-    t = (y-70)*365 + (y-69)/4 - (y-1)/100 + (y+299)/400;
-    t += tm->tm_yday;
-    t *= 24;
-    t += tm->tm_hour;
-    t *= 60;
-    t += tm->tm_min;
-    t *= 60;
-    t += tm->tm_sec;
-
-    return t;
-}
-
 /*
  * Quote a filename string if and only if it is necessary.
  * It is considered necessary if any one of these is true:
@@ -549,33 +501,24 @@ quote:
 static void timestamp(void)
 {
     struct compile_time * const oct = &official_compile_time;
-    const struct tm *tp, *best_gm;
+    const struct tm *tp;
 
     time(&oct->t);
-
-    best_gm = NULL;
 
     tp = localtime(&oct->t);
     if (tp) {
         oct->local = *tp;
-        best_gm = &oct->local;
         oct->have_local = true;
     }
 
     tp = gmtime(&oct->t);
     if (tp) {
         oct->gm = *tp;
-        best_gm = &oct->gm;
         oct->have_gm = true;
         if (!oct->have_local)
             oct->local = oct->gm;
     } else {
         oct->gm = oct->local;
-    }
-
-    if (best_gm) {
-        oct->posix = make_posix_time(best_gm);
-        oct->have_posix = true;
     }
 }
 
@@ -618,21 +561,6 @@ int main(int argc, char **argv)
     parse_cmdline(argc, argv, 1);
     if (terminate_after_phase())
         return 1;
-
-    /* At this point we have ofmt and the name of the desired debug format */
-    if (!using_debug_info) {
-        /* No debug info, redirect to the null backend (empty stubs) */
-        dfmt = &null_debug_form;
-    } else if (!debug_format) {
-        /* Default debug format for this backend */
-        dfmt = ofmt->default_dfmt;
-    } else {
-        dfmt = dfmt_find(ofmt, debug_format);
-        if (!dfmt) {
-            nasm_fatalf(ERR_USAGE, "unrecognized debug format `%s' for output format `%s'",
-                       debug_format, ofmt->shortname);
-        }
-    }
 
     /* Have we enabled TASM mode? */
     if (tasm_compatible_mode) {
@@ -763,7 +691,7 @@ int main(int argc, char **argv)
     }
 
     if (operating_mode & OP_NORMAL) {
-        ofile = nasm_open_write(outname, (ofmt->flags & OFMT_TEXT) ? NF_TEXT : NF_BINARY);
+        ofile = nasm_open_write(outname, NF_BINARY);
         if (!ofile)
             nasm_fatalf(ERR_PERROR, "unable to open output file `%s'", outname);
 
@@ -1062,7 +990,7 @@ static bool process_arg(char *p, char *q, int pass)
         return false;
 
     if (p[0] == '-' && !stopoptions) {
-        if (strchr("oOfpPdDiIlLFXuUZwW@", p[1])) {
+        if (strchr("oOfpPdDiIlLXuUZwW@", p[1])) {
             /* These parameters take values */
             if (!(param = get_param(p, q, &advance)))
                 return advance;
@@ -1083,11 +1011,9 @@ static bool process_arg(char *p, char *q, int pass)
             break;
 
         case 'f':       /* output format */
-            if (pass == 1) {
-                ofmt = ofmt_find(param, &ofmt_alias);
-                if (!ofmt) {
-                    nasm_fatalf(ERR_USAGE, "unrecognised output format `%s' - use -hf for a list", param);
-                }
+            if (pass == 1 && nasm_stricmp(param, ofmt->shortname)) {
+                nasm_fatalf(ERR_USAGE, "出力形式は `%s' だけで、`%s' は無い（docs/nos.md の 5.6）",
+                            ofmt->shortname, param);
             }
             break;
 
@@ -1179,13 +1105,9 @@ static bool process_arg(char *p, char *q, int pass)
             break;
 
         case 'F':       /* specify debug format */
-            if (pass == 1) {
-                using_debug_info = true;
-                if (debug_format_owned && debug_format)
-                    nasm_free((void *)debug_format);
-                debug_format = nasm_strdup(param);
-                debug_format_owned = true;
-            }
+        case 'g':
+        case 'y':
+            nasm_fatalf(ERR_USAGE, "-%c：-f %s はデバッグ情報を出さない（docs/nos.md の 5.6）", p[1], ofmt->shortname);
             break;
 
         case 'X':       /* specify error reporting format */
@@ -1198,29 +1120,10 @@ static bool process_arg(char *p, char *q, int pass)
             }
             break;
 
-        case 'g':
-            if (pass == 1) {
-                using_debug_info = true;
-                if (p[2]) {
-                    const char *s = nasm_skip_spaces(p + 2);
-                    if (debug_format_owned && debug_format)
-                        nasm_free((void *)debug_format);
-                    debug_format = nasm_strdup(s);
-                    debug_format_owned = true;
-                }
-            }
-            break;
-
         case 'h':
         case '?':
             help(stdout, get_opt_param(p, q, &advance));
             exit(0);    /* never need usage message here */
-            break;
-
-        case 'y':
-            /* legacy option */
-            help(stdout, "-F");
-            exit(0);
             break;
 
         case 't':
@@ -1383,7 +1286,7 @@ static bool process_arg(char *p, char *q, int pass)
                     show_version();
                     break;
                 case OPT_ABORT_ON_PANIC:
-                    abort_on_panic = true;
+                    erropt.abort_on_panic = true;
                     break;
                 case OPT_MANGLE:
                     if (pass == 2)
@@ -1923,13 +1826,9 @@ static void help(FILE *out, const char *what)
         case 'X':
         case 'L':
         case 'f':
-        case 'F':
         case 'O':
         case 'w':
         case 'M':
-            break;
-        case 'g':
-            with = 'F';
             break;
         case 'W':
             with = 'w';
@@ -2038,17 +1937,7 @@ static void help(FILE *out, const char *what)
                 SEE("-f"));
     }
     if (help_is(with, 'f')) {
-        ofmt_list(ofmt, out);
-    }
-    if (help_optor(with, 'F')) {
-        fprintf(out,
-                "    -g             generate debugging information\n"
-                "    -F format      select a debugging format%s\n"
-                "    -gformat       same as -g -F format\n",
-                SEE("-F"));
-    }
-    if (help_is(with, 'F')) {
-        dfmt_list(out);
+        fprintf(out, "       %-20s %s [default]\n", ofmt->shortname, ofmt->fullname);
     }
     if (help_optor(with, 'L')) {
         fprintf(out,

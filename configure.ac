@@ -18,8 +18,9 @@ dnl cross-compiling when in fact we are; running Wine here is at
 dnl the best very slow and doesn't buy us a single thing at all.
 PA_CROSS_COMPILE
 
-dnl Enable any available C extensions
-PA_PROG_CC([[-std=c23],[-std=c17],[-std=c11],[-std=c99]])
+dnl 方言の拡張を持たない C23 で組む（-f nos が取り込む common/nos_read.h は C23 で書かれている）
+: "${ac_cv_prog_cc_c23=-std=c23}"
+PA_PROG_CC
 AC_USE_SYSTEM_EXTENSIONS
 dnl Some environments abuse __STRICT_ANSI__ to disable some
 dnl function declarations
@@ -60,6 +61,23 @@ AS_IF([test "x$ac_cv_search_inflate" != xno],
 AS_IF([test "x$ac_cv_search_inflate" = xno],
       [AC_SUBST([ZLIB],['$(ZLIBOBJ)'])
        AC_SUBST([ZLIBINC],['-I$(top_srcdir)/zlib'])])
+
+dnl -f nos は、Nocturne の木の .NOS の定義と読み手（common/nos.h、common/nos_read.h）と、
+dnl x86-64 の下限の機能（common/x86_64/cpu_baseline.h）を取り込む（docs/nos.md の 5.6）
+AC_ARG_VAR([NOCTURNE_OS_DIR], [Nocturne の木の根の絶対パス（common/nos_read.h を持つ）])
+AS_IF([test -f "$NOCTURNE_OS_DIR/common/nos_read.h"], [],
+      [AC_MSG_ERROR([NOCTURNE_OS_DIR に、common/nos_read.h を持つ Nocturne の木の根を渡す])])
+AC_MSG_CHECKING([common/nos_read.h を組めるか])
+nocturne_save_CPPFLAGS=$CPPFLAGS
+CPPFLAGS="$CPPFLAGS -I$NOCTURNE_OS_DIR"
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include "common/nos_read.h"
+#include "common/x86_64/cpu_baseline.h"]],
+                                   [[struct nos_file f; (void)f;]])],
+                  [AC_MSG_RESULT([yes])],
+                  [AC_MSG_RESULT([no])
+                   AC_MSG_ERROR([C23 の C コンパイラーで common/nos_read.h を組めない])])
+CPPFLAGS=$nocturne_save_CPPFLAGS
+AC_SUBST([NOCTURNE_OS_DIR])
 
 dnl Checks for typedefs, structures, and compiler characteristics.
 AC_TYPE_SIZE_T

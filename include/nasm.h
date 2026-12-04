@@ -32,19 +32,11 @@ extern const char *_progname;
 /* Time stamp for the official start of compilation */
 struct compile_time {
     time_t t;
-    bool have_local, have_gm, have_posix;
-    int64_t posix;
+    bool have_local, have_gm;
     struct tm local;
     struct tm gm;
 };
 extern struct compile_time official_compile_time;
-
-/* POSIX timestamp if and only if we are not a reproducible build */
-extern bool reproducible;
-static inline int64_t posix_timestamp(void)
-{
-    return reproducible ? 0 : official_compile_time.posix;
-}
 
 #define NO_SEG  INT32_C(-1)     /* null segment value */
 #define SEG_ABS 0x40000000L     /* mask for far-absolute segments */
@@ -76,19 +68,7 @@ enum out_type {
     OUT_ZERODATA,   /* Initialized data, but all zero */
     OUT_ADDRESS,    /* An address (symbol value) */
     OUT_RELADDR,    /* A relative address */
-    OUT_SEGMENT,    /* A segment number */
-
-    /*
-     * These values are used by the legacy backend interface only; see
-     * nasm_ofmt_output() in asm/assemble.c for more information.
-     * These should never be used otherwise.  Once all backends have
-     * been fully migrated to the new interface they should be
-     * removed.
-     */
-    OUT_REL1ADR,
-    OUT_REL2ADR,
-    OUT_REL4ADR,
-    OUT_REL8ADR
+    OUT_SEGMENT     /* A segment number */
 };
 
 enum out_flags {
@@ -109,6 +89,8 @@ struct location {
 };
 extern struct location location; /* Current assembly location */
 
+struct insn;
+
 /*
  * The data we send down to the backend.
  * XXX: We still want to push down the base address symbol if
@@ -123,6 +105,7 @@ struct out_data {
     int bits;                   /* Bits mode of compilation */
     uint64_t size;              /* Size of output */
     const struct itemplate *itemp; /* Instruction template */
+    const struct insn *ins;     /* 組んでいる命令（命令でなければ NULL） */
     const void *data;           /* Data for OUT_RAWDATA */
     uint64_t toffset;           /* Target address offset for relocation */
     int32_t tsegment;           /* Target segment for relocation */
@@ -130,19 +113,6 @@ struct out_data {
     int64_t relbase;            /* Relative base for OUT_RELADDR */
     struct src_location where;  /* Source file and line */
     const char *what;           /* Additional description, e.g. "immediate" */
-
-    /*
-     * Legacy output data fields; some of these differ in their
-     * definition from the corresponding modern fields.
-     * See nasm_ofmt_output() in asm/assemble.c.
-     */
-    struct out_data_legacy {
-	const void *data;
-	enum out_type type;
-	uint64_t size;
-	int32_t tsegment;	/* Legacy name "segment" */
-	int32_t twrt;		/* Legacy name "wrt" */
-    } legacy;
 };
 
 /*
@@ -230,6 +200,7 @@ enum token_type { /* token types, other than chars */
     TOKEN_FLOATIZE,     /* __?floatX?__ */
     TOKEN_STRFUNC,      /* __utf16*__, __utf32*__ */
     TOKEN_IFUNC,        /* __ilog2*__ */
+    TOKEN_CFI_ID,       /* __?nos_cfi?__：関数の型の識別子（docs/nos.md の 5.6） */
     TOKEN_DECORATOR,    /* decorators such as {...} */
     TOKEN_MASM_PTR,     /* __?masm_ptr?__ for the masm package */
     TOKEN_MASM_FLAT,    /* __?masm_flat?__ for the masm package */
@@ -999,15 +970,6 @@ struct ofmt {
      */
     const char *extension;
 
-    /*
-     * Output format flags.
-     */
-#define OFMT_TEXT		1	/* Text file format */
-#define OFMT_KEEP_ADDR		2	/* Keep addr; no conversion to data */
-#define OFMT_ZERODATA		4	/* "Native" OUT_ZERODATA support */
-
-    unsigned int flags;
-
     int maxbits;                /* Maximum segment bits supported */
 
     /*
@@ -1046,37 +1008,6 @@ struct ofmt {
      * definition of struct out_data.
      */
     void (*output)(const struct out_data *data);
-
-    /*
-     * This procedure is called once for every symbol defined in
-     * the module being assembled. It gives the name and value of
-     * the symbol, in NASM's terms, and indicates whether it has
-     * been declared to be global. Note that the parameter "name",
-     * when passed, will point to a piece of static storage
-     * allocated inside the label manager - it's safe to keep using
-     * that pointer, because the label manager doesn't clean up
-     * until after the output driver has.
-     *
-     * Values of `is_global' are: 0 means the symbol is local; 1
-     * means the symbol is global; 2 means the symbol is common (in
-     * which case `offset' holds the _size_ of the variable).
-     * Anything else is available for the output driver to use
-     * internally.
-     *
-     * This routine explicitly _is_ allowed to call the label
-     * manager to define further symbols, if it wants to, even
-     * though it's been called _from_ the label manager. That much
-     * re-entrancy is guaranteed in the label manager. However, the
-     * label manager will in turn call this routine, so it should
-     * be prepared to be re-entrant itself.
-     *
-     * The `special' parameter contains special information passed
-     * through from the command that defined the label: it may have
-     * been an EXTERN, a COMMON or a GLOBAL. The distinction should
-     * be obvious to the output format from the other parameters.
-     */
-    void (*symdef)(char *name, int32_t segment, int64_t offset,
-                   int is_global, char *special);
 
     /*
      * This procedure is called when the source code requests a
@@ -1179,14 +1110,6 @@ struct ofmt {
     const struct pragma_facility *pragmas;
 };
 
-/*
- * Output format driver alias
- */
-struct ofmt_alias {
-    const char  *shortname;
-    const struct ofmt *ofmt;
-};
-
 extern const struct ofmt *ofmt;
 extern FILE *ofile;
 
@@ -1222,9 +1145,8 @@ struct dfmt {
     void (*linenum)(const char *filename, int32_t linenumber, int32_t segto);
 
     /*
-     * debug_deflabel - called whenever a label is defined. Parameters
-     * are the same as to 'symdef()' in the output format. This function
-     * is called after the output format version.
+     * debug_deflabel - called whenever a label is defined. is_global is
+     * 0 for a local label, 1 for a global or extern and 2 for a common.
      */
 
     void (*debug_deflabel)(char *name, int32_t segment, int64_t offset,

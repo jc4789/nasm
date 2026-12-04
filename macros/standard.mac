@@ -227,7 +227,6 @@ STD: nasm
 %defalias __NASM_VER__        __?NASM_VER?__
 
 %defalias __OUTPUT_FORMAT__   __?OUTPUT_FORMAT?__
-%defalias __DEBUG_FORMAT__    __?DEBUG_FORMAT?__
 
 %defalias __DATE__            __?DATE?__
 %defalias __DATE_NUM__        __?DATE_NUM?__
@@ -237,7 +236,6 @@ STD: nasm
 %defalias __UTC_DATE_NUM__    __?UTC_DATE_NUM?__
 %defalias __UTC_TIME__        __?UTC_TIME?__
 %defalias __UTC_TIME_NUM__    __?UTC_TIME_NUM?__
-%defalias __POSIX_TIME__      __?POSIX_TIME?__
 
 %defalias __FILE__            __?FILE?__
 %defalias __LINE__            __?LINE?__

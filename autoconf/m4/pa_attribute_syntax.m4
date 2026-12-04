@@ -7,5 +7,5 @@ dnl defined() is known to not always work right.
 
 dnl --------------------------------------------------------------------------
 AC_DEFUN([PA_ATTRIBUTE_SYNTAX],
-[#include "autoconf/attribute.h"
+[#include "$srcdir/autoconf/attribute.h"
 ])
