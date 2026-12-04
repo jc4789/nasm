@@ -21,6 +21,51 @@ apx:
         add r18, r19, r20
         ret
 
+        global x87:function
+x87:
+        fld st0                         ; fpu
+        fcomi st0, st1                  ; fpu。cmov は下限
+        fisttp dword [rsp]              ; fpu。sse3 は下限
+        ret
+
+        global wait_prefix:function
+wait_prefix:
+        wait                            ; 前置だけの行。fpu
+        ret
+
+        global mmx:function
+mmx:
+        emms                            ; mmx
+        pavgb mm0, mm1                  ; mmx。sse は下限
+        paddq mm0, mm1                  ; mmx。sse2 は下限
+        movdq2q mm0, xmm1               ; mmx。sse2 は下限
+        pabsb mm0, mm1                  ; mmx。ssse3 は下限
+        ret
+
+        global amd3dnow:function
+amd3dnow:
+        pfadd mm0, mm1                  ; 3dnow
+        femms                           ; 3dnow
+        ret
+
+        global amd3dnowext:function
+amd3dnowext:
+        pswapd mm0, mm1                 ; 3dnowext だけ
+        ret
+
+        global prefetches:function
+prefetches:
+        prefetch [rsp]                  ; intel64 は下限
+        prefetchw [rsp]
+        prefetchwt1 [rsp]
+        ret
+
+        global fast_call:function
+fast_call:
+        sysenter                        ; sep
+        sysexit
+        ret
+
         global assumed:function
 assumed:
         vaddps zmm0, zmm1, zmm2

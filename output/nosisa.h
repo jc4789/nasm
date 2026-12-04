@@ -3,7 +3,7 @@
 
 /*
  * x86-64 の命令の知識（docs/nos.md の 5.6）：アーキテクチャーの名前、組んだ命令が要る機能の名前（名前の作り方は
- * docs/nocturne-native-abi.md の §0）、使えない命令、巻き戻しの記録のレジスター、届いてはならない所を埋める byte。
+ * docs/nocturne-native-abi.md の §0）、仕様書に無い命令、巻き戻しの記録のレジスター、届いてはならない所を埋める byte。
  * -f nos の書き手（outnos.c）はアーキテクチャーを知らず、この口だけを使う。
  */
 
@@ -39,7 +39,7 @@ typedef void (*nosisa_add)(void *ctx, const char *feature);
 
 /*
  * 組んだ命令一つが要る機能の名前のうち、アーキテクチャーの下限（common/x86_64/cpu_baseline.h）に無い物を add に渡す。
- * 使えない命令と、要る機能の名前を決められない命令は、理由の文を返す（使える時は NULL）。
+ * 仕様書に無い命令と、要る機能の名前を決められない命令は、理由の文を返す（使える時は NULL）。
  */
 const char *nosisa_features(const struct itemplate *t, const insn *ins, nosisa_add add, void *ctx);
 

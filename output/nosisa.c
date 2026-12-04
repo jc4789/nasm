@@ -6,10 +6,12 @@
  *
  * 機能の名前は、作り手の公式の文書が CPUID の欄に付けた名前を小文字にした物である（docs/nocturne-native-abi.md の §0）：
  * SDM 第 1 巻 21 章の Field Name、そこに無い欄は Intel の ISE と APX の仕様、AMD の APM の CPUID の表の名前。命令と欄の対応は、
- * SDM 第 2 巻、ISE、APX の仕様の第 6 章、APM 第 3・4 巻の各命令の CPUID の列から書く。
+ * SDM 第 2 巻、ISE、APX の仕様の第 6 章、APM 第 3〜5 巻と付録 D の各命令の CPUID の列から書き、LLVM のフォークの
+ * X86InstrFeatureNames.td と同じ命令に同じ名前を付ける。
  *
- * 名前は、テンプレートの旗（x86/insns.dat）の表と、旗が欄を表さない命令の表から作る。旗の表で名前が決まらず、テンプレートの
- * CPU の段が x86-64 の基の段より新しい命令は、要る機能を決められないので誤りにする。
+ * 名前は、テンプレートの旗（x86/insns.dat）の表、旗が欄を表さない命令の表、オペランドのレジスターの級の表、WAIT の前置から
+ * 作る。命令を動かすかは CPU が決めるので、仕様書にある命令は全部受け付け、仕様書に無い命令（reject_rules）だけを誤りにする。
+ * 旗の表で名前が決まらず、テンプレートの CPU の段が x86-64 の基の段より新しい命令は、要る機能を決められないので誤りにする。
  */
 
 #include "nosisa.h"
@@ -61,6 +63,12 @@ struct flag_rule {
 #define FE(flag, enc, ...)  { flag, enc, NO_FLAG, NO_FLAG, { __VA_ARGS__ } }
 
 static const struct flag_rule flag_rules[] = {
+    F(IF_FPU, "fpu"),
+    F(IF_MMX, "mmx"),
+    /* insns.dat は SSE と SSE2 が足した MMX の形に、SSE と SSE2 の旗でなく、その CPU の段の旗を付ける */
+    { IF_MMX, ENC_ANY, IF_KATMAI, NO_FLAG, { "sse" } },
+    { IF_MMX, ENC_ANY, IF_WILLAMETTE, NO_FLAG, { "sse2" } },
+    F(IF_3DNOW, "3dnow"),
     F(IF_SSE, "sse"),
     F(IF_SSE2, "sse2"),
     F(IF_SSE3, "sse3"),
@@ -148,7 +156,6 @@ static const struct flag_rule flag_rules[] = {
     F(IF_AESKLE, "aeskle"),
     F(IF_AESKLEWIDE_KL, "aes_wide", "aeskle"),
     F(IF_INVPCID, "invpcid"),
-    F(IF_PREFETCHWT1, "prefetchwt1"),
     F(IF_PBNDKB, "pbndkb"),
     F(IF_PCONFIG, "pconfig"),
     F(IF_WBNOINVD, "wbnoinvd"),
@@ -177,7 +184,7 @@ static const struct flag_rule flag_rules[] = {
 #undef F
 #undef FE
 
-/* 使えない命令の旗。unless の旗を持つテンプレートは除く */
+/* 仕様書に無い命令の旗。unless の旗を持つテンプレートは除く */
 struct reject_rule {
     int flag;
     int unless;
@@ -185,9 +192,6 @@ struct reject_rule {
 };
 
 static const struct reject_rule reject_rules[] = {
-    { IF_FPU, NO_FLAG, "x87 の命令は使えない" },
-    { IF_MMX, NO_FLAG, "MMX の命令は使えない" },
-    { IF_3DNOW, NO_FLAG, "3DNow! の命令は使えない" },
     { IF_CYRIX, NO_FLAG, "Cyrix の命令は使えない" },
     { IF_IA64, NO_FLAG, "IA-64 の命令は使えない" },
     { IF_UNDOC, NO_FLAG, "文書に無い命令は使えない" },
@@ -206,8 +210,7 @@ static const int named_levels[] = { IF_PRESCOTT, IF_NEHALEM, IF_WESTMERE, IF_SAN
 enum opcode_action {
     OP_ADD,         /* 旗の表の名前に features を足す */
     OP_REPLACE,     /* 旗の表を使わず features にする（旗による拒否もしない） */
-    OP_NONE,        /* 名前は要らない（旗の表を使わない） */
-    OP_REJECT       /* 使えない。features[0] が理由 */
+    OP_NONE         /* 名前は要らない（旗の表を使わない） */
 };
 
 struct opcode_rule {
@@ -225,6 +228,11 @@ struct opcode_rule {
 
 static const struct opcode_rule opcode_rules[] = {
     { "cmov", true, ENC_LEGACY, NO_FLAG, OP_REPLACE, { "cmov" } },
+    /* SDM 第 1 巻 21 章の CMOV の欄：FCMOVcc と FCOMI の命令も表す */
+    { "fcmov", true, ENC_ANY, NO_FLAG, OP_ADD, { "cmov" } },
+    { "fcomi", true, ENC_ANY, NO_FLAG, OP_ADD, { "cmov" } },
+    { "fucomi", true, ENC_ANY, NO_FLAG, OP_ADD, { "cmov" } },
+    R("fisttp", OP_ADD, "sse3"),
     R("cmpxchg8b", OP_REPLACE, "cmpxchg8b"),
     R("cmpxchg16b", OP_REPLACE, "cmpxchg16b"),
     R("rdtsc", OP_REPLACE, "tsc"),
@@ -251,9 +259,14 @@ static const struct opcode_rule opcode_rules[] = {
     R("prefetcht0", OP_REPLACE, "sse"),
     R("prefetcht1", OP_REPLACE, "sse"),
     R("prefetcht2", OP_REPLACE, "sse"),
-    /* insns.dat は 3DNow! の旗を付けるが、SDM 第 2 巻は CPUID の PREFETCHW の欄で表す */
-    R("prefetch", OP_REPLACE, "prefetchw"),
-    R("prefetchw", OP_REPLACE, "prefetchw"),
+    /*
+     * 0F 0D の PREFETCH、PREFETCHW、PREFETCHWT1 は、AMD では 3DNowPrefetch、LM、3DNow のどれかを申告する CPU で動き
+     * （APM 第 3 巻の PREFETCH/PREFETCHW）、SDM 第 2 巻の PREFETCHW と PREFETCHWT1 は CPUID による #UD を持たない。
+     * LM は SDM の Intel64 の欄
+     */
+    R("prefetch", OP_REPLACE, "intel64"),
+    R("prefetchw", OP_REPLACE, "intel64"),
+    R("prefetchwt1", OP_REPLACE, "intel64"),
     R("getsec", OP_REPLACE, "smx"),
     R("popcnt", OP_ADD, "popcnt"),
     R("xsave", OP_REPLACE, "xsave"),
@@ -310,12 +323,18 @@ static const struct opcode_rule opcode_rules[] = {
     R("psmash", OP_REPLACE, "sev-snp"),
     R("rmpupdate", OP_REPLACE, "sev-snp"),
     R("vmgexit", OP_REPLACE, "sev-es"),
+    /* APM の付録 D の表 D-1 の 3DNow! の拡張 */
+    R("pf2iw", OP_REPLACE, "3dnowext"),
+    R("pfnacc", OP_REPLACE, "3dnowext"),
+    R("pfpnacc", OP_REPLACE, "3dnowext"),
+    R("pi2fw", OP_REPLACE, "3dnowext"),
+    R("pswapd", OP_REPLACE, "3dnowext"),
+    /* SDM 第 1 巻 21 章の SEP の欄 */
+    R("sysenter", OP_REPLACE, "sep"),
+    R("sysexit", OP_REPLACE, "sep"),
     /* ENDBR は、間接の分岐の検査を持たない CPU では何もしない（SDM 第 1 巻 18.1.2） */
     R("endbr32", OP_NONE),
     R("endbr64", OP_NONE),
-    /* SDM 第 2 巻：AMD の CPU は 64 bit のモードで #UD にし、それを表す CPUID の欄が無い */
-    R("sysenter", OP_REJECT, "SYSENTER は 64 bit のモードで使えることを CPUID が示さない"),
-    R("sysexit", OP_REJECT, "SYSEXIT は 64 bit のモードで使えることを CPUID が示さない"),
 };
 
 #undef R
@@ -438,15 +457,33 @@ static void emit_two(struct feature_sink *sink, const char *const features[2])
     emit(sink, features[1]);
 }
 
-/* x87 と MMX のレジスターを持つオペランドの形 */
-static bool legacy_registers(const struct itemplate *t)
-{
-    int i;
+/*
+ * オペランドのレジスターの級が要る機能。without の旗のテンプレートは除く。insns.dat は SSE2 が足した MMX のレジスターの
+ * 形に MMX の旗を付けず、3DNow! の命令は MMX のレジスターを使っても 3dnow と 3dnowext で表す
+ */
+struct register_rule {
+    opflags_t class;
+    int without;
+    const char *feature;
+};
 
-    for (i = 0; i < t->operands; i++)
-        if (t->opd[i] & (REG_CLASS_FPUREG | REG_CLASS_RM_MMX))
-            return true;
-    return false;
+static const struct register_rule register_rules[] = {
+    { REG_CLASS_FPUREG, NO_FLAG, "fpu" },
+    { REG_CLASS_RM_MMX, IF_3DNOW, "mmx" },
+};
+
+static void emit_registers(struct feature_sink *sink, const struct itemplate *t)
+{
+    size_t i;
+    int k;
+
+    for (i = 0; i < ARRAY_SIZE(register_rules); i++) {
+        if (has_flag(t, register_rules[i].without))
+            continue;
+        for (k = 0; k < t->operands; k++)
+            if (t->opd[k] & register_rules[i].class)
+                emit(sink, register_rules[i].feature);
+    }
 }
 
 const char *nosisa_features(const struct itemplate *t, const insn *ins, nosisa_add add, void *ctx)
@@ -458,6 +495,9 @@ const char *nosisa_features(const struct itemplate *t, const insn *ins, nosisa_a
     bool by_flags = true, named_by_rule = false;
     size_t i;
 
+    /* 前置の 9B は WAIT の命令である（SDM 第 2 巻の WAIT/FWAIT）。前置だけの行は PSEUDO のテンプレートで来る */
+    if (ins->prefixes[PPS_WAIT])
+        emit(&sink, "fpu");
     if (itemp_has(t, IF_PSEUDO))
         return NULL;
 
@@ -468,8 +508,6 @@ const char *nosisa_features(const struct itemplate *t, const insn *ins, nosisa_a
         if (!(r->encodings & encoding) || (r->with != NO_FLAG && !itemp_has(t, r->with)))
             continue;
         switch (r->action) {
-        case OP_REJECT:
-            return r->features[0];
         case OP_REPLACE:
         case OP_NONE:
             by_flags = false;
@@ -480,9 +518,6 @@ const char *nosisa_features(const struct itemplate *t, const insn *ins, nosisa_a
             break;
         }
     }
-
-    if (legacy_registers(t))
-        return "x87 と MMX のレジスターは使えない";
 
     if (by_flags) {
         for (i = 0; i < ARRAY_SIZE(reject_rules); i++)
@@ -496,6 +531,7 @@ const char *nosisa_features(const struct itemplate *t, const insn *ins, nosisa_a
                 emit_two(&sink, r->features);
         }
     }
+    emit_registers(&sink, t);
 
     /* APX の仕様の 3.1.4.3：拡張した汎用レジスターと REX2 は APX_F、新しい形の制御は APX_NCI_NDD_NF も要る */
     if ((ins->rex & REX_2) || uses_high_gpr(ins))
