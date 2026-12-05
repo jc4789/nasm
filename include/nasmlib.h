@@ -496,6 +496,7 @@ char * safe_alloc nasm_realpath(const char *rel_path);
 char * safe_alloc nasm_dirname(const char *path);
 char * safe_alloc nasm_basename(const char *path);
 char * safe_alloc nasm_catfile(const char *dir, const char *path);
+bool pure_func nasm_path_absolute(const char *path);
 
 /*
  * Various tokens to readable strings, with limit checking

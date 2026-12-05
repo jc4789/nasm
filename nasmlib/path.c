@@ -17,9 +17,13 @@
 #define PATH_MSDOS	2
 #define PATH_MACCLASSIC	3
 #define PATH_VMS	4
+#define PATH_NOCTURNE	5
 
 #ifdef PATHSTYLE
 /* PATHSTYLE set externally, hope it is correct */
+#elif defined(__nocturne__)
+/* ボリュームの文字と \ で区切る完全な道（C:\Src\a.asm）。作業の場所を持たない */
+# define PATHSTYLE PATH_NOCTURNE
 #elif defined(__MSDOS__) || defined(__DOS__) || \
     defined(__WINDOWS__) || defined(_Windows) ||                        \
     defined(__OS2__) || defined(_WIN16) || defined(WIN32) || defined(_WIN32)
@@ -49,7 +53,13 @@
 # define PATHSTYLE PATH_UNKNOWN
 #endif
 
-#if PATHSTYLE == PATH_MSDOS
+#if PATHSTYLE == PATH_NOCTURNE
+# define separators "\\"
+# define cleandirend "\\"
+# define catsep '\\'
+# define leaveonclean 3         /* C:\ を残す */
+# define curdir ""
+#elif PATHSTYLE == PATH_MSDOS
 # define separators "/\\:"
 # define cleandirend "/\\"
 # define catsep '\\'
@@ -146,6 +156,23 @@ char *nasm_dirname(const char *path)
 #endif
 
     return nasm_strndup(path, p-path);
+}
+
+/*
+ * 道が、作業の場所に依らない完全な道か。完全でない名前は、取り込みの道の
+ * 並び（-I）だけで探す。
+ */
+bool nasm_path_absolute(const char *path)
+{
+#if PATHSTYLE == PATH_NOCTURNE || PATHSTYLE == PATH_MSDOS
+    return ((path[0] | 0x20) >= 'a' && (path[0] | 0x20) <= 'z' &&
+            path[1] == ':' && ismatch(cleandirend, path[2]));
+#elif PATHSTYLE == PATH_UNIX
+    return path[0] == '/';
+#else
+    (void)path;
+    return false;
+#endif
 }
 
 /*

@@ -2475,6 +2475,18 @@ static FILE *inc_fopen_search(const char *file,
 
     ip = omode & INC_EXACT ? NULL : strlist_head(ipath_list);
 
+    /*
+     * 完全でない名前は、作業の場所でなく取り込みの道の並びだけで探す。
+     */
+    if (!nasm_path_absolute(file)) {
+        if (!ip) {
+            *slpath = NULL;
+            return NULL;
+        }
+        prefix = ip->str;
+        ip = ip->next;
+    }
+
     while (1) {
         sp = nasm_catfile(prefix, file);
         if (omode & INC_PROBE) {
@@ -2491,6 +2503,8 @@ static FILE *inc_fopen_search(const char *file,
             return fp;
         }
 
+        if (depend_misses)
+            strlist_add(depend_misses, sp);
         nasm_free(sp);
 
         if (!ip) {

@@ -470,6 +470,7 @@ bool pp_suppress_error(errflags severity);
 
 /* List of dependency files */
 extern struct strlist *depend_list;
+extern struct strlist *depend_misses;
 
 /* TASM mode changes some properties */
 extern bool tasm_compatible_mode;

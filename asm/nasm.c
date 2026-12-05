@@ -102,6 +102,9 @@ static bool depend_missing_ok = false;
 static char *depend_target = NULL;
 static char *depend_file = NULL;
 struct strlist *depend_list;
+/* 依存の報告 NDEP（--deps-out=）の出力の所と、探す順の前で無かった候補 */
+static char *ndep_file = NULL;
+struct strlist *depend_misses;
 
 static inline bool terminate_after_phase(void)
 {
@@ -457,6 +460,63 @@ static void emit_dependencies(struct strlist *list)
 }
 
 /*
+ * 依存の報告 NDEP（clang の --deps-out= と同じ形）：先頭の行 NDEP の後に、
+ * OUT、IN、DEP、MISS の行を種類ごとに重なりを除き、バイトの昇順で並べる。
+ */
+static int compare_strings(const void *a, const void *b)
+{
+    return strcmp(*(const char * const *)a, *(const char * const *)b);
+}
+
+static void emit_ndep_kind(FILE *out, const char *kind,
+                           const char **paths, size_t count)
+{
+    size_t i;
+
+    qsort(paths, count, sizeof *paths, compare_strings);
+    for (i = 0; i < count; i++)
+        if (i == 0 || strcmp(paths[i], paths[i-1]))
+            fprintf(out, "%s %s\n", kind, paths[i]);
+}
+
+static void emit_ndep(const char *inname, const char *outname)
+{
+    const struct strlist_entry *l;
+    const char **deps, **misses;
+    size_t ndeps = 0, nmisses = 0;
+    char *tmpname;
+    FILE *out;
+
+    deps = nasm_malloc((depend_list->nstr + 1) * sizeof *deps);
+    misses = nasm_malloc((depend_misses->nstr + 1) * sizeof *misses);
+    strlist_for_each(l, depend_list)
+        if (strcmp(l->str, inname))
+            deps[ndeps++] = l->str;
+    strlist_for_each(l, depend_misses)
+        misses[nmisses++] = l->str;
+
+    /* 途中で止まった報告を残さない：別の名前に書いてから置き換える */
+    tmpname = nasm_strcat(ndep_file, ".tmp");
+    out = nasm_open_write(tmpname, NF_TEXT);
+    if (!out) {
+        nasm_nonfatal("unable to write dependency file `%s'", ndep_file);
+    } else {
+        fputs("NDEP\n", out);
+        fprintf(out, "OUT %s\n", outname);
+        fprintf(out, "IN %s\n", inname);
+        emit_ndep_kind(out, "DEP", deps, ndeps);
+        emit_ndep_kind(out, "MISS", misses, nmisses);
+        if (fclose(out) || rename(tmpname, ndep_file)) {
+            remove(tmpname);
+            nasm_nonfatal("unable to write dependency file `%s'", ndep_file);
+        }
+    }
+    nasm_free(tmpname);
+    nasm_free(deps);
+    nasm_free(misses);
+}
+
+/*
  * Quote a filename string if and only if it is necessary.
  * It is considered necessary if any one of these is true:
  * 1. The filename contains control characters;
@@ -577,8 +637,20 @@ int main(int argc, char **argv)
     error_init();
     memcpy(nasm_limit_from_cmdline, nasm_limit, sizeof nasm_limit);
 
+    /* NDEP は Make の形の依存の文書を書かない */
+    if (ndep_file && !(operating_mode & OP_DEPEND)) {
+        if (!outname || nasm_path_absolute(inname) == false ||
+            nasm_path_absolute(outname) == false) {
+            nasm_fatalf(ERR_USAGE,
+                        "--deps-out= needs a complete path for the input and -o");
+        }
+        depend_misses = strlist_alloc(true);
+    } else if (ndep_file) {
+        nasm_fatalf(ERR_USAGE, "--deps-out= cannot be used with -M options");
+    }
+
     /* Dependency filename if we are also doing other things */
-    if (!depend_file && (operating_mode & ~OP_DEPEND)) {
+    if (!ndep_file && !depend_file && (operating_mode & ~OP_DEPEND)) {
         if (outname)
             depend_file = nasm_strcat(outname, ".d");
         else
@@ -598,7 +670,8 @@ int main(int argc, char **argv)
         }
     }
 
-    depend_list = (operating_mode & OP_DEPEND) ? strlist_alloc(true) : NULL;
+    depend_list = (operating_mode & OP_DEPEND) || ndep_file ?
+        strlist_alloc(true) : NULL;
 
     if (!depend_target)
         depend_target = quote_for_make(outname);
@@ -714,7 +787,9 @@ int main(int argc, char **argv)
 
     pp_cleanup_session();
 
-    if (depend_list && !terminate_after_phase())
+    if (ndep_file && !terminate_after_phase())
+        emit_ndep(inname, outname);
+    else if (depend_list && !terminate_after_phase())
         emit_dependencies(depend_list);
 
     raa_free(offsets);
@@ -724,6 +799,7 @@ int main(int argc, char **argv)
     src_free();
     strlist_free(&include_path);
     nasm_free(depend_file);
+    nasm_free(ndep_file);
     nasm_free(depend_target);
 
     return terminate_after_phase();
@@ -931,7 +1007,8 @@ enum text_options {
     OPT_DEBUG,
     OPT_INFO,
     OPT_REPRODUCIBLE,
-    OPT_BITS
+    OPT_BITS,
+    OPT_DEPS_OUT
 };
 enum need_arg {
     ARG_NO,
@@ -970,6 +1047,7 @@ static const struct textargs textopts[] = {
     {"debug",    OPT_DEBUG, ARG_MAYBE, 0},
     {"reproducible", OPT_REPRODUCIBLE, ARG_NO, 0},
     {"bits",     OPT_BITS, ARG_YES, 0},
+    {"deps-out", OPT_DEPS_OUT, ARG_YES, 0},
     {NULL, OPT_BOGUS, ARG_NO, 0}
 };
 
@@ -1330,6 +1408,10 @@ static bool process_arg(char *p, char *q, int pass)
                     break;
                 case OPT_REPRODUCIBLE:
                     reproducible = true;
+                    break;
+                case OPT_DEPS_OUT:
+                    if (pass == 2)
+                        nasm_strdupto(&ndep_file, param);
                     break;
                 case OPT_HELP:
                     /* Allow --help topic without *requiring* topic */
