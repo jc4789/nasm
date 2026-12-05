@@ -5,6 +5,10 @@
 #include "nasmlib.h"
 #include "error.h"
 
+#ifdef __nocturne__
+# include "nocturne_io.h"
+#endif
+
 #ifdef HAVE_FCNTL_H
 # include <fcntl.h>
 #endif
@@ -208,6 +212,9 @@ void nasm_set_binary_mode(FILE *f)
 FILE *nasm_open_read(const char *filename, enum file_flags flags)
 {
     FILE *f = NULL;
+#ifdef __nocturne__
+    f = nasm_nocturne_open_read(filename);
+#else
     os_filename osfname;
 
     osfname = os_mangle_filename(filename);
@@ -238,6 +245,7 @@ FILE *nasm_open_read(const char *filename, enum file_flags flags)
 
         os_free_filename(osfname);
     }
+#endif
 
     if (!f && (flags & NF_FATAL))
         nasm_fatalf(ERR_NOFILE, "unable to open input file: `%s': %s",
@@ -249,6 +257,9 @@ FILE *nasm_open_read(const char *filename, enum file_flags flags)
 FILE *nasm_open_write(const char *filename, enum file_flags flags)
 {
     FILE *f = NULL;
+#ifdef __nocturne__
+    f = nasm_nocturne_open_write(filename);
+#else
     os_filename osfname;
 
     osfname = os_mangle_filename(filename);
@@ -262,10 +273,14 @@ FILE *nasm_open_write(const char *filename, enum file_flags flags)
         f = os_fopen(osfname, fopen_flags);
         os_free_filename(osfname);
     }
+#endif
 
     if (!f && (flags & NF_FATAL))
         nasm_fatalf(ERR_NOFILE, "unable to open output file: `%s': %s",
                     filename, strerror(errno));
+
+    if (!f)
+        return NULL;
 
     switch (flags & NF_BUF_MASK) {
     case NF_IONBF:
@@ -292,6 +307,9 @@ static const os_fopenflag fopenflags_rb[3] = { 'r', 'b', 0 };
  */
 bool nasm_file_exists(const char *filename)
 {
+#ifdef __nocturne__
+    return nasm_nocturne_file_exists(filename);
+#else
 #ifndef os_access
     FILE *f;
 #endif
@@ -313,6 +331,7 @@ bool nasm_file_exists(const char *filename)
 
     os_free_filename(osfname);
     return exists;
+#endif
 }
 
 /*
@@ -320,6 +339,9 @@ bool nasm_file_exists(const char *filename)
  */
 off_t nasm_file_size(FILE *f)
 {
+#ifdef __nocturne__
+    return (off_t)nasm_nocturne_file_size(f);
+#else
     off_t where, end;
     os_struct_stat st;
 
@@ -353,6 +375,7 @@ off_t nasm_file_size(FILE *f)
 
 fail:
     return -1;
+#endif
 }
 
 /*
@@ -360,6 +383,9 @@ fail:
  */
 off_t nasm_file_size_by_path(const char *pathname)
 {
+#ifdef __nocturne__
+    return (off_t)nasm_nocturne_file_size_by_path(pathname);
+#else
     os_filename osfname;
     off_t len = -1;
     os_struct_stat st;
@@ -377,6 +403,7 @@ off_t nasm_file_size_by_path(const char *pathname)
     }
 
     return len;
+#endif
 }
 
 /*
@@ -384,7 +411,9 @@ off_t nasm_file_size_by_path(const char *pathname)
  */
 bool nasm_file_time(time_t *t, const char *pathname)
 {
-#ifdef os_stat
+#ifdef __nocturne__
+    return nasm_nocturne_file_time(t, pathname);
+#elif defined(os_stat)
     os_filename osfname;
     os_struct_stat st;
     bool rv = false;
@@ -399,6 +428,8 @@ bool nasm_file_time(time_t *t, const char *pathname)
 
     return rv;
 #else
+    (void)t;
+    (void)pathname;
     return false;               /* No idea how to do this on this OS */
 #endif
 }

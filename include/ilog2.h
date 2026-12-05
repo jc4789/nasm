@@ -39,12 +39,12 @@ extern int const_func alignlog2_64(uint64_t v);
 
 extern_inline unsigned int const_func ilog2_32(uint32_t v)
 {
-    return stdc_leading_zeros(defang_zero(v)) ^ 31;
+    return stdc_leading_zeros((uint32_t)defang_zero(v)) ^ 31;
 }
 
 extern_inline unsigned int const_func ilog2_64(uint64_t v)
 {
-    return stdc_leading_zeros(defang_zero(v)) ^ 63;
+    return stdc_leading_zeros((uint64_t)defang_zero(v)) ^ 63;
 }
 
 # else

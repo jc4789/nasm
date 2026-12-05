@@ -4,6 +4,16 @@
 #include "compiler.h"
 #include "nasmlib.h"
 
+#ifdef __nocturne__
+# include "nocturne_io.h"
+
+size_t nasm_get_stack_size_limit(void)
+{
+    return nasm_nocturne_stack_limit();
+}
+
+#else
+
 #ifdef HAVE_SYS_RESOURCE_H
 # include <sys/resource.h>
 #endif
@@ -45,4 +55,5 @@ size_t nasm_get_stack_size_limit(void)
     return SIZE_MAX;
 }
 
+#endif
 #endif

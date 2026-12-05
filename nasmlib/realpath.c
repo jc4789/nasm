@@ -17,7 +17,15 @@
 
 #include "nasmlib.h"
 
-#ifdef HAVE_CANONICALIZE_FILE_NAME
+#ifdef __nocturne__
+# include "nocturne_io.h"
+
+char *nasm_realpath(const char *rel_path)
+{
+    return nasm_nocturne_realpath(rel_path);
+}
+
+#elif defined(HAVE_CANONICALIZE_FILE_NAME)
 
 /*
  * GNU-specific, but avoids the realpath(..., NULL)

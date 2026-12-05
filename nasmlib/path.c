@@ -54,8 +54,8 @@
 #endif
 
 #if PATHSTYLE == PATH_NOCTURNE
-# define separators "\\"
-# define cleandirend "\\"
+# define separators "\\/"
+# define cleandirend "\\/"
 # define catsep '\\'
 # define leaveonclean 3         /* C:\ を残す */
 # define curdir ""

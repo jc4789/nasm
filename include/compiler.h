@@ -33,6 +33,8 @@
 #  include "config/msvc.h"
 # elif defined(__WATCOMC__)
 #  include "config/watcom.h"
+# elif defined(__nocturne__)
+#  include "config/nocturne.h"
 # else
 #  include "config/unknown.h"
 # endif
@@ -334,13 +336,15 @@ static inline void *mempset(void *dst, int c, size_t n)
 /*
  * How to tell the compiler that a function doesn't return
  */
-#ifdef HAVE_STDNORETURN_H
-# include <stdnoreturn.h>
-# define no_return noreturn
-#elif defined(_MSC_VER)
-# define no_return __declspec(noreturn)
-#else
-# define no_return noreturn_func
+#ifndef no_return
+# ifdef HAVE_STDNORETURN_H
+#  include <stdnoreturn.h>
+#  define no_return noreturn
+# elif defined(_MSC_VER)
+#  define no_return __declspec(noreturn)
+# else
+#  define no_return noreturn_func
+# endif
 #endif
 
 /* Function priority: pure < reproducible < unsequenced < const */

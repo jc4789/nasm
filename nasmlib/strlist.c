@@ -6,6 +6,9 @@
  */
 
 #include "strlist.h"
+#ifdef __nocturne__
+# include "nocturne_io.h"
+#endif
 
 /*
  * Create a string list. The list can be uniqizing or not.
@@ -173,7 +176,12 @@ void strlist_write(const struct strlist *list, const char *sep, FILE *f)
 	size_t seplen = strlen(sep);
 
 	strlist_for_each(sl, list) {
+#ifdef __nocturne__
+		nasm_nocturne_fwrite(sl->str, 1, sl->size - 1, f);
+		nasm_nocturne_fwrite(sep, 1, seplen, f);
+#else
 		fwrite(sl->str, 1, sl->size - 1, f);
 		fwrite(sep, 1, seplen, f);
+#endif
 	}
 }

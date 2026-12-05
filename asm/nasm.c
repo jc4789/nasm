@@ -44,6 +44,20 @@ struct forwrefinfo {            /* info held on forward refs. */
 const char *_progname;
 
 static void open_and_process_respfile(char *, int);
+#ifdef __nocturne__
+# include "nocturne_io.h"
+# define fprintf  nasm_nocturne_fprintf
+# define vfprintf nasm_nocturne_vfprintf
+# define fputs    nasm_nocturne_fputs
+# define fputc    nasm_nocturne_fputc
+# define fwrite   nasm_nocturne_fwrite
+# define fflush   nasm_nocturne_fflush
+# define fclose   nasm_nocturne_fclose
+# define rename   nasm_nocturne_rename
+# define remove   nasm_nocturne_remove
+# define exit     nasm_nocturne_exit
+#endif
+
 static void parse_cmdline(int, char **, int);
 static void assemble_file(const char *, struct strlist *);
 static void help(FILE *out, const char *what);
@@ -428,7 +442,11 @@ static void emit_dependencies(struct strlist *list)
             return;
         }
     } else {
+#ifdef __nocturne__
+        deps = NASM_NOCTURNE_OUT_STREAM;
+#else
         deps = stdout;
+#endif
     }
 
     linepos = fprintf(deps, "%s :", depend_target);
@@ -455,8 +473,15 @@ static void emit_dependencies(struct strlist *list)
 
     strlist_free(&list);
 
+#ifdef __nocturne__
+    if (deps != NASM_NOCTURNE_OUT_STREAM)
+        fclose(deps);
+    else
+        fflush(deps);
+#else
     if (deps != stdout)
         fclose(deps);
+#endif
 }
 
 /*
@@ -582,10 +607,17 @@ static void timestamp(void)
     }
 }
 
+#ifdef __nocturne__
+int nasm_main(int argc, char **argv)
+{
+    /* Do these as early as possible */
+    erropt.file = NASM_NOCTURNE_ERR_STREAM;
+#else
 int main(int argc, char **argv)
 {
     /* Do these as early as possible */
     erropt.file = stderr;
+#endif
     _progname = argv[0];
     if (!_progname || !_progname[0])
         _progname = "nasm";
@@ -705,7 +737,11 @@ int main(int argc, char **argv)
                     nasm_fatalf(ERR_PERROR,
                                 "unable to open output file `%s'", outname);
             } else {
+#ifdef __nocturne__
+                ofile = NASM_NOCTURNE_OUT_STREAM;
+#else
                 ofile = stdout;
+#endif
             }
 
             location.known = false;
@@ -1053,8 +1089,13 @@ static const struct textargs textopts[] = {
 
 static void show_version(void)
 {
+#ifdef __nocturne__
+    fprintf(NASM_NOCTURNE_OUT_STREAM, "NASM version %s compiled on %s%s\n",
+            nasm_version, nasm_date, nasm_compile_options);
+#else
     printf("NASM version %s compiled on %s%s\n",
            nasm_version, nasm_date, nasm_compile_options);
+#endif
     exit(0);
 }
 
@@ -1080,7 +1121,11 @@ static bool process_arg(char *p, char *q, int pass)
             break;
         case 's':
             if (pass == 1)
+#ifdef __nocturne__
+                erropt.file = NASM_NOCTURNE_OUT_STREAM;
+#else
                 erropt.file = stdout;
+#endif
             break;
 
         case 'o':       /* output file */
@@ -1200,7 +1245,11 @@ static bool process_arg(char *p, char *q, int pass)
 
         case 'h':
         case '?':
+#ifdef __nocturne__
+            help(NASM_NOCTURNE_OUT_STREAM, get_opt_param(p, q, &advance));
+#else
             help(stdout, get_opt_param(p, q, &advance));
+#endif
             exit(0);    /* never need usage message here */
             break;
 
@@ -1417,7 +1466,11 @@ static bool process_arg(char *p, char *q, int pass)
                     /* Allow --help topic without *requiring* topic */
                     if (!param)
                         param = q;
+#ifdef __nocturne__
+                    help(NASM_NOCTURNE_OUT_STREAM, param);
+#else
                     help(stdout, param);
+#endif
                     exit(0);
                 default:
                     panic();
@@ -1534,8 +1587,12 @@ static void process_response_file(const char *file, int pass)
     char str[2048];
     FILE *f = nasm_open_read(file, NF_TEXT);
     if (!f) {
+#ifdef __nocturne__
+        nasm_fatalf(ERR_PERROR, "unable to open response file `%s'", file);
+#else
         perror(file);
         exit(-1);
+#endif
     }
     while (fgets(str, sizeof str, f)) {
         process_args(str, pass);
@@ -1566,6 +1623,7 @@ static void parse_cmdline(int argc, char **argv, int pass)
      */
     memcpy(warning_state, warning_default, sizeof warning_state);
 
+#ifndef __nocturne__
     /*
      * First, process the NASMENV environment variable.
      */
@@ -1575,6 +1633,10 @@ static void parse_cmdline(int argc, char **argv, int pass)
         process_args(envcopy, pass);
         nasm_free(envcopy);
     }
+#else
+    (void)envreal;
+    (void)envcopy;
+#endif
 
     /*
      * Now process the actual command line.
@@ -1845,6 +1907,15 @@ void close_output(bool error)
     if (!ofile)
         return;
 
+#ifdef __nocturne__
+    if (nasm_nocturne_is_msg_stream(ofile)) {
+        fflush(ofile);
+    } else {
+        fclose(ofile);
+        if (error && !keep_all)
+            remove(outname);
+    }
+#else
     if (ofile == stdout || ofile == stdin) {
         fflush(ofile);
     } else {
@@ -1852,6 +1923,7 @@ void close_output(bool error)
         if (error && !keep_all)
             remove(outname);
     }
+#endif
     ofile = NULL;
 }
 

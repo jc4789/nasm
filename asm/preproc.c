@@ -2657,7 +2657,11 @@ static FILE *inc_fopen(const char *file,
 
     if (!fp && !skip_open && (omode & INC_NEEDED)) {
         if (!path)
+#ifdef __nocturne__
+            errno = N_ERR_NOT_FOUND;
+#else
             errno = ENOENT;
+#endif
 
         nasm_nonfatal("unable to open include file `%s': %s",
                       file, strerror(errno));

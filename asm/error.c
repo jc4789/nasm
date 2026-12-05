@@ -12,6 +12,16 @@
 #include "srcfile.h"
 #include "strlist.h"
 
+#ifdef __nocturne__
+# include "nocturne_io.h"
+# define fprintf  nasm_nocturne_fprintf
+# define vfprintf nasm_nocturne_vfprintf
+# define fputs    nasm_nocturne_fputs
+# define fputc    nasm_nocturne_fputc
+# define fflush   nasm_nocturne_fflush
+# define exit     nasm_nocturne_exit
+#endif
+
 struct error_format {
     const char *beforeline;     /* Before line number, if present */
     const char *afterline;      /* After line number, if present */
