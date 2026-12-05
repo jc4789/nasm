@@ -2476,15 +2476,22 @@ static FILE *inc_fopen_search(const char *file,
     ip = omode & INC_EXACT ? NULL : strlist_head(ipath_list);
 
     /*
-     * 完全でない名前は、作業の場所でなく取り込みの道の並びだけで探す。
+     * 完全でない名前は、作業の場所でなく、今のファイルのフォルダー（-I で
+     * 探す前）と取り込みの道の並びで探す。
      */
+    char *here = NULL;
     if (!nasm_path_absolute(file)) {
-        if (!ip) {
+        const char *current = src_get_fname();
+        if (!(omode & INC_EXACT) && current && nasm_path_absolute(current)) {
+            here = nasm_dirname(current);
+            prefix = here;
+        } else if (ip) {
+            prefix = ip->str;
+            ip = ip->next;
+        } else {
             *slpath = NULL;
             return NULL;
         }
-        prefix = ip->str;
-        ip = ip->next;
     }
 
     while (1) {
@@ -2500,6 +2507,7 @@ static FILE *inc_fopen_search(const char *file,
             *slpath = sp;
             if (!prefix[0])
                 *omp |= INC_EXACT;
+            nasm_free(here);
             return fp;
         }
 
@@ -2509,6 +2517,7 @@ static FILE *inc_fopen_search(const char *file,
 
         if (!ip) {
             *slpath = NULL;
+            nasm_free(here);
             return NULL;
         }
 
@@ -2542,7 +2551,18 @@ static FILE *inc_fopen(const char *file,
     const int64_t pass = pass_count();
     bool skip_open = !!(omode & INC_PROBE);
 
-    fhep = (struct file_hash_entry **)hash_find(&FileHash, file, &hi);
+    /*
+     * 完全でない名前の答えは、今のファイルのフォルダーで変わるので、覚えの
+     * 鍵にフォルダーを含める。
+     */
+    char *key = NULL;
+    if (!nasm_path_absolute(file) && !(omode & INC_EXACT) && src_get_fname()) {
+        char *dir = nasm_dirname(src_get_fname());
+        key = nasm_strcatn(dir, "\n", file, NULL);
+        nasm_free(dir);
+    }
+    const char *lookup = key ? key : file;
+    fhep = (struct file_hash_entry **)hash_find(&FileHash, lookup, &hi);
     if (fhep) {
         fhe = *fhep;
         path = fhe->path;
@@ -2576,7 +2596,7 @@ static FILE *inc_fopen(const char *file,
             nasm_free(*fhep);
             *fhep = fhe;
         } else {
-            hash_add(&hi, nasm_strdup(file), fhe);
+            hash_add(&hi, nasm_strdup(lookup), fhe);
         }
 
         /*
@@ -2646,6 +2666,7 @@ static FILE *inc_fopen(const char *file,
     if (found_fhe)
         *found_fhe = path ? fhe : NULL;
 
+    nasm_free(key);
     return fp;
 }
 
