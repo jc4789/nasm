@@ -62,7 +62,7 @@ AS_IF([test "x$ac_cv_search_inflate" = xno],
       [AC_SUBST([ZLIB],['$(ZLIBOBJ)'])
        AC_SUBST([ZLIBINC],['-I$(top_srcdir)/zlib'])])
 
-dnl -f nos は、Nocturne の木の .NOS の定義と読み手（common/nos.h、common/nos_read.h）と、
+dnl -f nos は、Nocturne の木の NOS の定義と読み手（common/nos.h、common/nos_read.h）と、
 dnl x86-64 の下限の機能（common/x86_64/cpu_baseline.h）を取り込む（docs/nos.md の 5.6）
 AC_ARG_VAR([NOCTURNE_OS_DIR], [Nocturne の木の根の絶対パス（common/nos_read.h を持つ）])
 AS_IF([test -f "$NOCTURNE_OS_DIR/common/nos_read.h"], [],
