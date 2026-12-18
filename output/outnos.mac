@@ -6,6 +6,9 @@
 OUT: nos
 %define __?SECT?__ [section .text]
 
+;; 64 bit の Nocturne の ABI（ポインターと int が 64 bit）。clang の Nocturne の的が定義する _NOS64 と同じ名前と値
+%define _NOS64 1
+
 %imacro nos_assumes 1+.nolist
 [nos_assumes %1]
 %endmacro
