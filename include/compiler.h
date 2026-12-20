@@ -305,11 +305,7 @@ static inline void *mempset(void *dst, int c, size_t n)
  * Hints to the compiler that a particular branch of code is more or
  * less likely to be taken.
  */
-#ifdef __tsuki__
-# include <tsuki/hint.h>
-# define likely(x)	tsuki_likely(x)
-# define unlikely(x)	tsuki_unlikely(x)
-#elif defined(HAVE___BUILTIN_EXPECT)
+#ifdef HAVE___BUILTIN_EXPECT
 # define likely(x)	__builtin_expect(!!(x), true)
 # define unlikely(x)	__builtin_expect(!!(x), false)
 #else
