@@ -3,7 +3,7 @@
 
 /* NASM の Nocturne 64 bit ネイティブ ABI 実装（core.NLIB / c.NLIB / cmd_io）。
    テレタイプ・POSIX・標準入出力（stdin/stdout/stderr）を一切使わず、構造化コマンド NFrame と
-   ストアハンドル（n_handle_open / n_handle_call / n_io_call / n_stream_open）だけで動く。 */
+   ストアハンドル（n_handle_open / n_handle_call / n_stream_open）だけで動く。 */
 #include "compiler.h"
 #include "nasmlib.h"
 #include "nocturne_io.h"
