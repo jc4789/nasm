@@ -381,20 +381,10 @@ int nasm_nocturne_remove(const char *path)
 
 size_t nasm_nocturne_stack_limit(void)
 {
-    n_handle self = n_thread_self();
-    if (!self)
+    struct n_thread_stack stack;
+    if (N_QUERY_READ(n_thread_self(), N_TEXT(N_THREAD_QUERY_STACK), N_THREAD_STACK_SCHEMA, &stack) < 0 || !stack.bytes)
         return SIZE_MAX;
-    struct n_frame *f = NULL;
-    if (cmd_handle_query(self, N_TEXT(N_THREAD_QUERY_STACK), sizeof(struct n_thread_stack), &f) < 0 || !f)
-        return SIZE_MAX;
-    size_t limit = SIZE_MAX;
-    if (n_frame_is(f, N_THREAD_STACK_SCHEMA)) {
-        const struct n_thread_stack *st = n_frame_payload(f);
-        if (st->bytes > 0)
-            limit = (size_t)st->bytes;
-    }
-    n_free(f);
-    return limit;
+    return (size_t)stack.bytes;
 }
 
 int64_t n_process_entry(const struct n_startup_frame *sf)
